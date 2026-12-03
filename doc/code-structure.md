@@ -29,6 +29,9 @@ never imports frontend.
 
 - `cli.py` -- argparse, listfile expansion, entry point.
 - `gvpy_cli.py` -- alternate flat-preprocessor CLI (see section 9).
+- `api.py` -- `expand()`: parses and elaborates one template in-process through
+  `Manager.parse_files` and `Manager.elaborate`, and returns the top module's text (user guide
+  section 16).
 - `manager.py` -- `Manager` class; owns the run, resolves paths, drives the parse -> elaborate -> flush
   sequence.
 
@@ -55,7 +58,9 @@ never imports frontend.
   `ununique_inst`, `synonym`, `generate*`, `generate_w_name`), Verilog emission (`emit`, `instantiate`,
   `execute`).
 - `user_lib.py` -- `UserMixin` facade for user-visible helpers.
-- `user_config.py` -- `include()` + `context(manager, top)` runtime context.
+- `user_config.py` -- `include()` + `context(manager, top)` runtime context. `include()` parses a
+  snippet once per run and content and keeps the code object in `_INCLUDE_CODE`, keyed by the
+  absolute path and a SHA-256 of the file bytes. `cache.clear_all()` clears it.
 - `cache.py` -- process-wide singletons (section 5).
 - `hashing.py` -- canonical-JSON SHA-256 parameter signatures.
 - `config_handler.py` -- JSON/`.cfg` parameter store.
@@ -64,6 +69,8 @@ never imports frontend.
 - `_scalars.py` -- scalar coercion: the permissive rule for `-p` values, the lossless rule for `xml2json`.
 - `output_writer.py` -- flush cache to disk, write `.vlist` / `.depend` / `genesispy_clean.sh`.
 - `reporting.py` -- exception hierarchy and `error()` / `warning()` reporters.
+- `run_config.py` -- `RunConfig`, the settings of one run and the one copy of their defaults,
+  filled by argparse in the command and by keyword arguments in the API.
 
 **Template library (`lib/`)** -- imported by generated modules, never by the engine.
 
@@ -87,33 +94,54 @@ emitter without touching the engine.
 ## 3. End-to-end pipeline
 
 ```text
-   .vpy / .svpy sources                JSON / .cfg params
-          │                                       │
-          ▼                                       ▼
-   template.parser.parse_vpy            config_handler.ConfigHandler
-          │                                       │
-          ▼                                       │
-   template.emitter.write_module                  │
-          │  (writes raw_dir/<stem>.py)           │
-          ▼                                       │
-   importlib -> generated module class             │
-          │                                       │
-          ▼                                       │
-   Manager.gen_verilog                            │
-    ├─ top = TopModule(manager) ──────────────────┘
-    ├─ user_config.context(manager, top)
-    └─ top.execute()
-          │   (recursive: unique_inst -> child.execute())
-          │
-          ├─► cache.MODULE_CACHE              (dedup, two-stage)
-          ├─► cache.MODULE_NAME_NUM_DERIVS    (suffix counter)
-          └─► cache.OUTFILE_CONTENT_CACHE     (filename -> Verilog text)
-                       │
-                       ▼
-          output_writer.flush_to_disk
-                       │
-                       ▼
-   genesis_synth/   genesis_verif/   .vlist   .depend   genesispy_clean.sh
+  Templates                1. Command line                 Parameters
+  .vpy  .svpy              cli.parse_args, input lists     --cfg  --json-cfg  --defaults  -p
+      |                          |                                     |
+      +------------+-------------+                                     v
+                   |                                   +-------------------------------+
+                   v                                   | ConfigHandler                 |
+  +-----------------------------------+                | priority, low to high:        |
+  | 2. Parse                          |                | --defaults, .cfg, JSON,       |
+  | template.parser, template.emitter |                | command line                  |
+  | one Python class per template     |                +-------------------------------+
+  +-----------------------------------+                                |
+                   |                                                   |
+                   v                                                   |
+          Generated Python                                             |
+          raw_dir/<stem>.py                                            |
+                   |                                                   |
+                   | import                                parameter() |
+                   v                                                   |
+  +-----------------------------------+                                |
+  | 3. Elaborate                      |<-------------------------------+
+  | Manager.elaborate                 |
+  | top.execute()                     |   per instance      +--------------------------+
+  |                                   |-------------------->| unique_inst / generate   |
+  |                                   |  keywords override  | child.execute()          |
+  |                                   |<- - - - - - - - - - |                          |
+  +-----------------------------------+      recursion      +--------------------------+
+                   |          ^
+  _flush_outfile() |          : hit: reuse module
+ write_side_file() v          :
+  +-----------------------------------------------+
+  | Caches (cache.py)                             |
+  | MODULE_CACHE            dedup, two keys       |
+  | MODULE_NAME_NUM_DERIVS  _unqN suffix counter  |
+  | OUTFILE_CONTENT_CACHE   file name -> text     |
+  | SIDE_FILES              side file names       |
+  +-----------------------------------------------+
+                   |
+                   v
+  +-----------------------------------------------+
+  | 4. Flush                                      |
+  | Manager.flush_outputs, output_writer          |
+  | writes a file only when it differs            |
+  +-----------------------------------------------+
+         |                   |                   |
+         v                   v                   v
+  Verilog, side files Resolved              Lists
+  genesis_synth/      parameters            .vlist  .depend
+  genesis_verif/      --json-out            genesispy_clean.sh
 ```
 
 Stage by stage:
@@ -136,16 +164,19 @@ writes `<raw_dir>/<stem>.py`, and registers a generated-line -> `.vpy`-line map.
 `--gen-only` (which calls `Manager._discover_generated_modules` instead, expecting `.py` files already
 present in `raw_dir`). Terminal under `--parse-only`.
 
-**Elaboration phase.** `Manager.gen_verilog` builds the `cfg_handler` (reads any `--json-cfg` / `--cfg` /
-`--parameter` overrides), imports the generated `.py` for the top module via `Manager.load_top_module`,
-instantiates it (`top = TopModule(manager)`), enters `user_config.context(manager, top)`, and calls
-`top.execute()`. Recursion happens inside `execute()`: each `unique_inst` / `instantiate` / `generate*` call
-resolves another generated class (`Manager.resolve_module_class` loads on demand), constructs a child
-`UniqueModule`, and runs its `execute()`.
+**Elaboration phase.** `Manager.gen_verilog` calls `Manager.elaborate` and then
+`Manager.flush_outputs`. `Manager.elaborate` builds the `cfg_handler` (reads any `--json-cfg` /
+`--cfg` / `--parameter` overrides), imports the generated `.py` for the top module via
+`Manager.load_top_module`, instantiates it (`top = TopModule(manager)`), enters
+`user_config.context(manager, top)`, and calls `top.execute()`. It then checks for unused
+configuration items and writes no file. Recursion happens inside `execute()`: each `unique_inst` /
+`instantiate` / `generate*` call resolves another generated class (`Manager.resolve_module_class`
+loads on demand), constructs a child `UniqueModule`, and runs its `execute()`. `genesispy.expand`
+stops after `Manager.elaborate` and reads the top's text from memory.
 
 **Emission & caching.** Each `UniqueModule` instance has a private `_outfile_handle` populated by `emit(...)`
 calls. After the body finishes, the footer in `template/emitter.py` calls `UniqueModule.emit_param_footer()`
-(a no-op unless `--param-footer` is set) and then `UniqueModule._flush_outfile()`, which copies the buffer into
+(a no-op under `--no-param-footer`) and then `UniqueModule._flush_outfile()`, which copies the buffer into
 `cache.OUTFILE_CONTENT_CACHE[<unique_module_name><output_suffix>]` and mirrors it under every registered
 synonym name (from `synonym`; a clone keeps the source's unique module name and needs no mirror).
 
@@ -167,9 +198,10 @@ runs as a short-circuit before parsing -- `--clean` exits before any `.vpy` is t
 The frontend is the only place that knows the `.vpy` input syntax. Four files:
 
 - **`parser.py`** translates one `.vpy` source to a column-zero Python string: `//;` lines become bare Python
-  at indent `(leading_spaces // 4)`; plain Verilog lines become `emit(...)` calls whose indent follows the
-  controlling `//;` block; backtick interpolations become attribute references on `self`. Block ends are
-  explicit sentinels (`# endfor`, `# endif`, `# endwhile`); the parser has no other way to detect block end.
+  at indent `(leading_spaces // 4)`; plain Verilog lines become `self.emit(...)` calls whose indent
+  follows the controlling `//;` block. Backtick expressions become f-string fields evaluated in
+  `execute()`'s namespace. Block ends are explicit sentinels (`# endfor`, `# endif`, `# endwhile`),
+  and the parser has no other way to detect block end.
 
   `parse_vpy(syntax=...)` selects one of two directive flavours over the same downstream machinery. The
   default `"genesis"` is the syntax above. `"j2"` (`_parse_vpy_j2`, selected by `--j2` on both `genesispy`
@@ -182,8 +214,8 @@ The frontend is the only place that knows the `.vpy` input syntax. Four files:
   `super().execute()`, and pastes `template/aliases.alias_prelude_source()`, which binds the bare-name
   aliases as locals so user code can write `parameter(...)` instead of `self.parameter(...)`. The `_FOOTER` block appends the shared `CLASS_BODY_TAIL` (the
   `emit_param_footer()` call) and then flushes the per-instance buffer into `cache.OUTFILE_CONTENT_CACHE` and
-  mirrors synonyms. `gvpy_cli._build_class_from_vpy` is a second class factory with no `_FOOTER` of its own;
-  it appends the same `CLASS_BODY_TAIL` so the two cannot drift.
+  mirrors synonyms, marking the output final. `gvpy_cli._build_class_from_vpy` is a second class factory;
+  it appends the same `_FOOTER` so the two cannot drift.
 - **`runtime.py`** is the import target for generated files. It re-exports `UniqueModule` and `UserMixin` (so
   generated files have a single import path), defines `StrCallable` (a `str` subclass whose `__call__` returns
   self, so `` `mname` `` and `` `mname()` `` both produce the same name), and owns the `LINE_MAP` registry
@@ -196,14 +228,15 @@ The frontend is the only place that knows the `.vpy` input syntax. Four files:
   paths cannot drift apart. The `pyinclude`/`pinclude` bindings carry the namespace the included Python
   populates -- `globals()` in the rendered prelude, the `ns` argument in `alias_dict`.
 
-A generated `.py` file is therefore a thin shell: two `import` lines plus the rewritten body. All real work
-happens in `unique_module.py` / `user_lib.py` / `cache.py` / `config_handler.py`, reached transitively via
-`self.<method>` calls.
+A generated `.py` file is therefore a thin shell: imports, the class header with the alias prelude,
+and the rewritten body. All real work happens in `unique_module.py` / `user_lib.py` / `cache.py` /
+`config_handler.py`, reached transitively via `self.<method>` calls.
 
 ## 5. Dedup model
 
-`cache.py` exposes seven module-level singletons, reset by `cache.clear_all()` (the test fixture and
-`gvpy_cli.main` call it; `genesispy` runs once per process and never needs to):
+`cache.py` exposes ten module-level singletons, reset by `cache.clear_all()` (the test fixture,
+`cli.main` and `gvpy_cli.main` call it before a run, `cli.main` only when no run is active
+(`cache.RUN_ACTIVE` false), and `genesispy.expand` calls it at the start and end of each call):
 
 - `MODULE_CACHE: Dict[str, UniqueModule]` -- `unique_name` -> elaborated instance.
 - `MODULE_NAME_NUM_DERIVS: Dict[str, int]` -- base name -> next derivative index (drives `Foo_unq1`,
@@ -212,35 +245,61 @@ happens in `unique_module.py` / `user_lib.py` / `cache.py` / `config_handler.py`
   text. Flushed by `output_writer.flush_to_disk`.
 - `UNUNIQUE_REGISTRY: Dict[str, Dict]` -- base name -> ununique_inst call record; deduplication for
   `ununique_inst` / `generate_base`.
+- `SIDE_FILES: Dict[str, Dict]` -- side file name -> writer instance path and `listed` flag, set by
+  `UniqueModule.write_side_file`. The text is in `OUTFILE_CONTENT_CACHE` under the same name.
 - `OUTFILE_TAGS: Dict[str, str]` -- filename -> `'synth' | 'verif' | 'synth_and_verif'`; built by
   Manager before flush from a path-based DFS over the elaborated instance tree.
 - `OUTFILE_ORDER: List[str]` -- output filenames in DFS first-seen walk order; used by output_writer
   to emit product lists in a consistent order matching Perl Manager.pm:1330-1395.
 - `INCLUDED_FILES: List[str]` -- resolved paths of `include()`'d template files; consumed by
   `output_writer.write_file_lists` as the `.depend` prerequisite list.
+- `OUTFILE_UNLISTED: Set[str]` and `OUTFILE_COMMENT: Dict[str, Any]` -- file names kept out of the file
+  lists, and file name -> comment style where it differs from `--output-comment`. Both are derived
+  by `Manager._populate_outfile_tags` (below), not set by templates.
 
-Cache keys come from `hashing.sha256_param_signature(module_name, params)` -- canonical-JSON SHA-256 hex
-digest, stable across Python runs (see [genesis2-incompatibilities.md](./genesis2-incompatibilities.md) section 1
-for why this is not bit-equal to Perl `Digest::SHA` over `Data::Dumper`).
+`MODULE_CACHE`, `OUTFILE_CONTENT_CACHE`, `UNUNIQUE_REGISTRY` and `SIDE_FILES` are journaled
+dicts: `cache.journaled()` records their `__setitem__` and `__delitem__` calls, and a discarded
+duplicate rolls all four back. A `generate_w_name` entry or a side file written by a discarded
+child therefore disappears with it.
+
+The `unique_inst` keys come from `hashing.dedup_signature(module_name, params)` -- canonical-JSON
+SHA-256 hex digest, stable across Python runs (see
+[genesis2-incompatibilities.md](./genesis2-incompatibilities.md) section 1 for why this is not
+bit-equal to Perl `Digest::SHA` over `Data::Dumper`). A `UniqueModule` value enters as its instance
+path and unique module name, an `IntEnum` or `StrEnum` member as its value, and any other `Enum`
+member, `Fraction`, `Decimal`, `bytes`, `frozenset` or `range` as a tagged content form. Any
+other object in the keywords makes it return None, and the call then takes no hit and stores
+nothing. Such an object only in the resolved parameters (a body default) leaves the pre-key: the
+call takes no post-key hit and is stored under the pre-key alone.
+`unique_inst_param` keys and names with `hashing.sha256_param_signature`, the same digest with
+any other object entered as its type name and `repr()`.
 
 `unique_inst` runs a two-stage cache:
 
 - **Pre-key** -- `"<base>::<sha256(explicit_overrides)>"`. Hashed before `execute()` runs; on hit, returns
   the cached instance without re-elaborating.
-- **Post-key** -- `"<base>::post::<sha256(resolved_params)>"`. Hashed after `execute()` resolves every
-  `parameter(...)` call against the override / ConfigHandler / default ladder. Collapses the case where two
-  calls converge on the same final param state -- e.g. `unique_inst(Foo)` and `unique_inst(Foo, N=8)` when
-  `Foo`'s body itself sets `parameter('N', 8)`. On a post-key hit, the freshly elaborated child is discarded
-  and its `MODULE_CACHE` / `OUTFILE_CONTENT_CACHE` writes are rolled back via the `cache.journaled()` block
-  wrapping the call (see [`interfaces.md`](./interfaces.md) `genesispy.cache`). Genesis2 had no
-  equivalent post-elaboration dedup (see
-  [genesis2-incompatibilities.md](./genesis2-incompatibilities.md) section 3 for the parity implication).
+- **Post-key** -- `"<base>::post::<sha256(resolved_params)>"`. Hashed after `execute()` resolves
+  every `parameter(...)` call against the override / ConfigHandler / default ladder. Collapses the
+  case where two calls converge on the same final param state -- e.g. `unique_inst(Foo)` and
+  `unique_inst(Foo, N=8)` when `Foo`'s body itself sets `parameter('N', 8)`. On a post-key hit, the
+  freshly elaborated child is discarded and its `MODULE_CACHE` / `OUTFILE_CONTENT_CACHE` writes are
+  rolled back via the `cache.journaled()` block wrapping the call (see
+  [`interfaces.md`](./interfaces.md) `genesispy.cache`), and the existing module is stored under the
+  call's pre-key, so the next equal call hits before elaborating. Genesis2 had no equivalent
+  post-elaboration dedup (see [genesis2-incompatibilities.md](./genesis2-incompatibilities.md)
+  section 3 for the parity implication).
 
-Both keys also fold a **scoped-subtree signature**: every `--parameter top.A.B.x=2`-style hierarchical CLI
-override rooted at the prospective instance contributes to the dedup hash. Two instances of the same parent
-module at different paths therefore stay distinct when their descendants have different scoped overrides,
-even before the descendants run. Implementation: `unique_module._scoped_subtree_signature`, mirroring
-Perl `UniqueModule.pm:415-440`.
+Both keys also fold a **scoped-subtree signature**: every path-addressed value (`.cfg`
+`configure()`, JSON `Parameters`, `--parameter top.A.B.x=2`) rooted at the prospective instance
+contributes to the dedup hash. `ConfigHandler.scoped_entries_below` reads them from a merged map
+indexed by path prefix, built once and dropped by `ConfigHandler._drop_scoped_map` on any later
+write to one of the three stores. Each path and name holds the value the lookup returns: the
+command-line value, else the `.cfg` or JSON value of higher stored priority, `.cfg` on a tie.
+Two instances of the same parent module at different paths therefore stay distinct when their
+descendants have different scoped overrides, even before the descendants run. Implementation:
+`unique_module._scoped_subtree_signature`. Perl gets the same separation by skipping its module
+cache for an instance that holds an override or lies on the path to one
+(`UniqueModule.pm:1214-1226`).
 
 `unique_inst_param` uses a single stage: the cache key is
 `"<base>::param::<sha256-of-resolved-params>"` (plus `"::sub::<sha256>"` on scoped-override paths),
@@ -284,22 +343,17 @@ Legacy XML configs convert via `genesispy-xml2json`. Full `ConfigHandler` API: s
 
 ## 7. Output products
 
-- `genesis_synth/<name><suffix>` -- synthesisable flavour.
-- `genesis_verif/<name><suffix>` -- verification flavour.
-- `<top>.vlist` -- full compile-order file list (every emitted `.v`,
-  regardless of synth/verif tag). Companion `<top>.vlist.verif` lists
-  verif + synth_and_verif paths and is written only when at least one
-  verif-tagged file exists.
-- `<top>.depend` -- Make-style dependency list (override path with `--depend FILE`).
-- `genesispy_clean.sh` -- sweeps the output products for the run.
-- `genesis_raw/<stem>.py` -- generated Python intermediates. Persist by default in `./genesis_raw/`.
-  `--use-tmp` relocates them under `/tmp/genesispy_*` (auto-cleaned at exit; `--keep-tmp` preserves the
-  scratch). `--gen-raw` additionally writes the emitted Verilog into `raw_dir` for inspection.
-- Optional `--json-out FILE` -- resolved configuration tree.
-- Optional `--product FILE.ext` (Genesis2 compat) -- writes three product lists: `FILE.ext` (master),
-  `FILE.synth.ext`, `FILE.verif.ext`. Suppresses the default `.vlist` pair.
-- Optional `--vf-out FILE` -- writes just the master list to `FILE` (`.vf` auto-appended), no side-files.
-- Optional `--path FILE` -- directories touched during elaboration.
+[User guide](./user-guide.md) section 13 lists the files a run writes. Side files are files from
+`UniqueModule.write_side_file` and outputs of templates whose extension `register_extension` or
+`--extension` registered. Their text is in `cache.OUTFILE_CONTENT_CACHE` and the side-file records
+in `cache.SIDE_FILES`. `Manager._populate_outfile_tags` gives each `write_side_file` file its
+instance's tag, so the file lands in the instance's synth or verif directory, and a place before
+the instance's own output in `OUTFILE_ORDER`, in call order. An extension output is its instance's
+own output. The same walk fills `OUTFILE_UNLISTED` (side files with `listed=False` and outputs of
+`:nolist` extensions), which `output_writer` leaves out of every list, and `OUTFILE_COMMENT` (the
+comment style of outputs whose extension registered one). `output_writer.flush_to_disk` also
+leaves out a side file whose `SIDE_FILES` entry has `listed=False`, whether or not the walk
+reached its instance. Names are written as given, with no `.v` appended.
 
 ## 8. Control flags
 
@@ -319,27 +373,32 @@ Selected flags (`genesispy --help` is authoritative for the full list, including
 | `--out-type synth\|verif\|both` | Filter outputs by flavour.                                                                                                      |
 | `--unq-style numeric\|param`    | Selects `generate(...)` dispatch (numeric suffix vs. param-encoded names).                                                      |
 | `--input-list FILE`             | Recursively expand a listfile of `--input` / `--src-path` / `--inc-path`.                                                       |
-| `--extension EXT_IN=EXT_OUT`    | Map an input extension to an output extension (repeatable; default `.vpy=.v`, `.svpy=.sv`).                                     |
+| `--extension EXT_IN=EXT_OUT`    | Map an input to an output extension (repeatable; default `.vpy=.v`, `.svpy=.sv`); suffixes `:nolist`, `:comment=PREFIX`.        |
 | `--system-verilog` / `-sv`      | Shorthand for `--extension .vpy=.sv`. Conflicts with an explicit `--extension .vpy=...`.                                        |
 | `--product FILE.ext`            | Write `FILE.ext` / `FILE.synth.ext` / `FILE.verif.ext` (Genesis2 semantics).                                                    |
 | `--j2` / `-j2`                  | Parse templates in the j2 directive flavour instead of `//;` + backticks.                                                       |
 | `--source-comment PREFIX`       | Line-comment prefix of the source language; sets the `<comment>;` sentinel.                                                     |
-| `--output-comment P\|O,C`       | Comment style genesispy emits (module banner, `--stdout` separator).                                                            |
-| `--param-footer`                | Append a resolved-parameter provenance block after each generated module.                                                       |
+| `--output-comment P\|O,C`       | Comment style genesispy emits (module banner, parameter footer, `--stdout` separator).                                          |
+| `--no-param-footer`             | Omit the resolved-parameter provenance block that follows each generated module by default.                                     |
+| `--param-footer`                | Deprecated; does nothing (the footer is on by default).                                                                         |
 | `--vf-out FILE`                 | Single-file product list (auto-appends `.vf`; no `.synth`/`.verif` side-files, unlike `--product`); conflicts with `--product`. |
 | `--json-out`                    | Dump resolved configuration tree.                                                                                               |
 
 ## 9. `gvpy` CLI
 
 `gvpy_cli.py` is a lightweight flat-preprocessor entry that wraps `template.parser` with a stripped-down
-`_GvpyManager` (single file in, single file out, no `genesis_synth/` / `genesis_verif/` split, `pp()`
-formatter helper). It builds module classes in memory instead of writing `.py` files, but shares
+`_GvpyManager` (one or more input files, each emitted in turn to stdout, no `genesis_synth/` /
+`genesis_verif/` split, `pp()` formatter helper). It builds module classes in memory instead of
+writing `.py` files, but shares
 `Manager`'s file search (`manager.find_file` / `manager.resolve_cfg_path`), its `_loaded_classes`
 registry contract (a `synonym()` target resolves in a later string-named `generate()`), and its
 `synonym_class` refusals. The argparse helpers both command lines use (deprecated aliases, comment-prefix
 validators) live in `cli_common.py`. Useful for one-off `.vpy` expansion outside the full elaboration
 flow. The flat-parameter flag is `--parameter` / `-p`, matching genesispy; `--defparam` is retained as a
 hidden alias indefinitely and emits a one-time deprecation warning.
+
+`gvpy` writes no file list and no `.depend`. [User guide](./user-guide.md) section 10 states which
+side files it writes.
 
 ## 10. Pointers
 

@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from genesispy.gvpy_cli import _GvpyManager, _stem, main
+from genesispy.gvpy_cli import _GvpyManager, main
 from genesispy.reporting import GenesisPyError, ParseError
 
 
@@ -57,8 +57,3 @@ def test_resolve_module_class_miss_is_a_genesispy_error(tmp_path: Path) -> None:
     mgr = _mgr(tmp_path)
     with pytest.raises(GenesisPyError, match="Cannot resolve module"):
         mgr.resolve_module_class("nope")
-
-
-@pytest.mark.parametrize("path", ["foo.vp", "foo.gvp", "foo.svp"])
-def test_stem_keeps_legacy_extensions_that_the_parser_rejects(path: str) -> None:
-    assert _stem(path) == path

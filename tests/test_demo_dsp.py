@@ -13,6 +13,7 @@ simulator. That is the demo's own gate, run by hand from ``demos/dsp``.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -139,3 +140,61 @@ def test_a_quoted_command_line_reaches_steady_state(demo: Path) -> None:
     r = _make(demo, "intg", flag)
     assert r.returncode == 0, f"make intg failed:\n{r.stdout}\n{r.stderr}"
     assert "genesispy" not in r.stdout, r.stdout
+
+
+def _sweep(name: str) -> list[str]:
+    """Return SWEEP_<name> from verif/sweeps.mk, in table order."""
+    text = (DEMO / "verif" / "sweeps.mk").read_text().replace("\\\n", " ")
+    for line in text.splitlines():
+        lhs, sep, rhs = line.partition(":=")
+        if sep and lhs.strip() == f"SWEEP_{name}":
+            return rhs.split()
+    raise LookupError(f"SWEEP_{name} not in sweeps.mk")
+
+
+def test_dsp_lib_edit_rebuilds(demo: Path) -> None:
+    """spec_mux derives its widths from lib/qfmt.py, a plain Python import that
+    the generated depfile does not list."""
+    r = _make(demo, "spec_mux")
+    assert r.returncode == 0, f"make spec_mux failed:\n{r.stdout}\n{r.stderr}"
+    vf = demo / "build" / "spec_mux" / "default" / "spec_mux.vf"
+    later = vf.stat().st_mtime + 2
+    os.utime(demo / "lib" / "qfmt.py", (later, later))
+    r = _make(demo, "-q", "spec_mux")
+    assert r.returncode == 1, f"make -q spec_mux gave {r.returncode}:\n{r.stdout}\n{r.stderr}"
+
+
+def test_dsp_pylint_file_set(demo: Path) -> None:
+    """A testbench tree under build/ is not pylint's to compile: vlint-tb
+    removes and rewrites it while lint runs."""
+    env = {**os.environ, "GENESISPY": str(REPO / "bin" / "genesispy"), "BUILDDIR": "build"}
+    r = subprocess.run(
+        [str(demo / "verif" / "run-tb.sh"), "f_sat", "default", "gen"],
+        cwd=demo, env=env, capture_output=True, text=True, timeout=300,
+    )
+    assert r.returncode == 0, f"run-tb.sh failed:\n{r.stdout}\n{r.stderr}"
+    assert list((demo / "build").glob("tb_f_sat/*/gen/raw/*.py"))
+    r = _make(demo, "-n", "pylint")
+    assert r.returncode == 0, f"make -n pylint failed:\n{r.stdout}\n{r.stderr}"
+    recipe = [ln for ln in r.stdout.splitlines() if "py_compile" in ln]
+    assert len(recipe) == 1, r.stdout
+    args = recipe[0].split("py_compile", 1)[1].split()
+    tops = tuple(f"build/{t}/default/raw/" for t in TOPS)
+    assert args and all(a.startswith(tops) for a in args), recipe[0]
+    assert "tb_" not in recipe[0], recipe[0]
+
+
+def test_dsp_per_configuration_rules(demo: Path) -> None:
+    """Each sweep entry is its own rule, so make -j runs a name's
+    configurations in parallel."""
+    def sweep_runs(target: str) -> list[str]:
+        r = subprocess.run(
+            ["make", "-n", target], cwd=demo, capture_output=True, text=True, timeout=60,
+        )
+        assert r.returncode == 0, f"make -n {target} failed:\n{r.stdout}\n{r.stderr}"
+        return re.findall(r"run-tb\.sh spec_mux (\S+) \$sim", r.stdout)
+
+    sweep = _sweep("spec_mux")
+    for k, cfg in enumerate(sweep):
+        assert sweep_runs(f"test-spec_mux.{k}") == [cfg], f"test-spec_mux.{k}"
+    assert sorted(sweep_runs("test-spec_mux")) == sorted(sweep)

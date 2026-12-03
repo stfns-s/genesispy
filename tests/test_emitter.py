@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import os
+import re
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -124,10 +127,64 @@ def test_emit_module_calls_param_footer_before_flush() -> None:
     """The generated tail emits the footer while the buffer is still open."""
     src = emitter.emit_module("x.vpy", "self.emit('hi')")
     assert "self.emit_param_footer()" in src
-    assert src.index("self.emit_param_footer()") < src.index("self._flush_outfile()")
+    assert src.index("self.emit_param_footer()") < src.index("self._flush_outfile(final=True)")
     compile(src, "x.py", "exec")
 
 
 def test_class_body_tail_is_shared_with_the_footer() -> None:
-    """gvpy reuses CLASS_BODY_TAIL; it must stay a prefix of _FOOTER."""
+    """CLASS_BODY_TAIL must stay a prefix of _FOOTER."""
     assert emitter._FOOTER.startswith(emitter.CLASS_BODY_TAIL)
+
+
+def test_class_header_carries_input_ext() -> None:
+    src = emitter.emit_module("/x/Foo.VPY", "")
+    assert "_INPUT_EXT = '.vpy'" in src
+
+
+def test_comment_matching_line_map_end(tmp_path: Path) -> None:
+    vpy = _write_vpy(
+        tmp_path, "early.vpy",
+        "//; x = 1\n"
+        "//; # end of template body\n"
+        "//; y = 2\n"
+        "//; raise ValueError('late')\n",
+    )
+    py_path = emitter.write_module(str(vpy), str(tmp_path / "raw"))
+
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("early_gen", py_path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    class _StubMgr:
+        cfg_handler = None
+        output_suffix = ".v"
+        no_module_cache = False
+
+    inst = mod.early(_StubMgr())  # type: ignore[arg-type]
+    with pytest.raises(ValueError) as info:
+        inst.execute()
+    formatted = runtime.remap_traceback(info.value)
+    assert f'File "{vpy}", line 4' in formatted, formatted
+
+
+def test_comment_matching_line_map_end_in_include(tmp_path: Path) -> None:
+    (tmp_path / "snip.vpy").write_text(
+        "//; x = 1\n"
+        "//; # end of template body\n"
+        "//; y = 2\n"
+        "//; raise ValueError('late')\n"
+    )
+    (tmp_path / "top.vpy").write_text(
+        "module `mname` ();\n"
+        "//; include('snip.vpy')\n"
+        "endmodule\n"
+    )
+    src = str(Path(__file__).resolve().parents[1] / "src")
+    r = subprocess.run(
+        [sys.executable, "-m", "genesispy.cli", "-i", "top.vpy", "-t", "top", "--out-dir", "o"],
+        cwd=tmp_path, env={**os.environ, "PYTHONPATH": src}, capture_output=True, text=True,
+    )
+    assert "ValueError: late" in r.stderr, r.stderr
+    assert re.search(r'File "[^"]*snip\.vpy", line 4,', r.stderr), r.stderr

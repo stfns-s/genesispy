@@ -67,3 +67,22 @@ def test_canonical_dict_str_collision_raises() -> None:
     # drop one value.
     with pytest.raises(TypeError, match="collapse under str"):
         _canonical({1: "a", "1": "b"})
+
+
+def test_canonical_immutable_types_by_content() -> None:
+    import decimal
+    import enum
+    import fractions
+
+    Mode = enum.Enum("Mode", "FAST SLOW")
+    assert _canonical(Mode.FAST, strict=True) == {"__enum__": "Mode", "__member__": "FAST"}
+    assert _canonical(fractions.Fraction(2, 4), strict=True) == {
+        "__type__": "Fraction", "__text__": "1/2"}
+    assert _canonical(decimal.Decimal("1.5"), strict=True) == {
+        "__type__": "Decimal", "__text__": "1.5"}
+    assert _canonical(b"\x01\xff", strict=True) == {"__bytes__": "01ff"}
+    assert _canonical(range(1, 9, 2), strict=True) == {"__range__": [1, 9, 2]}
+    assert _canonical(frozenset({3, 1, 2}), strict=True) == {"__frozenset__": [1, 2, 3]}
+    assert _canonical(frozenset({"b", 1}), strict=True) == _canonical(
+        frozenset({1, "b"}), strict=True)
+

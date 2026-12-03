@@ -69,23 +69,48 @@ duplicates do not register as a parity failure.
 Perl emits `FILE`, `small_<basename>`, `tiny_<basename>` (underscore prefix). genesispy emits
 `FILE`, `<stem>-small<ext>`, `<stem>-tiny<ext>` (suffix on the stem). Content differences: genesispy
 lists every parameter the template declares, where Perl leaves out those it never read, and Perl
-also files a parameter whose value refers to an instance under `ImmutableParameters`
-(`ConfigHandler.pm:676-708`). Each node also carries `TemplateName`, and a forced item may carry
-`InputSource`; `genesispy-json2xml` drops the latter, since Genesis2 discards `Range` and `Doc` and
-then rejects any item key besides `Name` and one value key (`ConfigHandler.pm:901-906`).
+also files a parameter whose value contains itself under `ImmutableParameters`, with the text
+`Recursive Declaration` in place of the repeated part (`ConfigHandler.pm:683-724`, `765-769`).
+genesispy rejects such a value, and any other value JSON cannot hold, and writes none of the
+three files. On read, Perl resolves an `InstancePath`, as an item's value or inside an array or
+hash, to the instance object (`ConfigHandler.pm:1083`, `1151`, `1185`). genesispy ignores such an
+entry: the parameter keeps the value the template or a higher source gives it.
 
-## 5. Command-line overrides: bare names, unused overrides warn
+Each node also carries `TemplateName`, which Genesis2 ignores in an XML config, and a forced item
+may carry `InputSource`. `genesispy-json2xml` drops the latter, since Genesis2 discards `Range` and
+`Doc` and then rejects any item key besides `Name` and one value key (`ConfigHandler.pm:901-906`).
 
-**Where:** `config_handler.py:_init_cmdln_from_manager`, `report_unused`
+## 5. Command-line overrides: bare names, typed values, unused overrides warn
 
-- With `--params-global`, a bare `-p W=9` is accepted and applies to every instance whose body
-  reads `W`. Without the flag a bare `-p` is an error, as in Genesis2, which always requires
-  `path.name` (`ConfigHandler.pm:363-366`). gvpy accepts a bare `-p` without the flag. The
-  dotted form works in both engines.
-- A command-line or `.cfg` override that no instance reads is reported after elaboration as
-  `warning: override NAME was never used` and the run exits 0; Genesis2's `Finalize` dies
-  (`ConfigHandler.pm:436-442`). JSON parameters are not checked in either engine.
+**Where:** `config_handler.py:_init_cmdln_from_manager`, `report_unused`,
+`_scalars.py:coerce_scalar`
 
-The `.cfg` API (`configure`, `get_configuration`, `exists_configuration`, `remove_configuration`)
-requires `path.name`, and `get_configuration` on a name nothing set is fatal, as in Genesis2
-(`ConfigHandler.pm:1349-1356, 1512`).
+- A bare `-p NAME=VALUE`, accepted under `--params-global` and by gvpy, and an unused override,
+  which warns where Genesis2 dies, follow [user guide](./user-guide.md) section 6.3.
+- A `-p` value is typed: `true` or `false` in any case becomes a bool, an optional sign and
+  digits an int, and text with `.`, `e` or `E` that Python's `float()` accepts a float. Blanks
+  around such a value are stripped. Any other text stays a string. Genesis2 keeps every value as
+  the string typed (`ConfigHandler.pm:355-374`), so a value used as text changes: `010` becomes
+  `10`, `+5` becomes `5`, `1e3` becomes `1000.0` and `TRUE` becomes `True`. User guide section
+  9.3 states the rule.
+
+## 6. Parameter footer on by default
+
+**Where:** `UniqueModule.emit_param_footer`, `cli.py`, `gvpy_cli.py`
+
+genesispy appends a comment block after each generated module that has parameters, listing every
+resolved parameter with its value and source. Genesis2 emits no such block, so the Verilog differs
+from a Genesis2 run by these trailing comments. `--no-param-footer` removes the block
+([user guide](./user-guide.md) section 9.4).
+
+## 7. A deduplicated instance has the sub-instances of its source
+
+**Where:** `unique_module.py:_new_as_clone`, `unique_module.py:unique_inst`
+
+On a dedup hit genesispy returns a clone of the cached instance, which shares the source's
+sub-instance dict. `get_subinst`, `exists_subinst`, `get_subinst_array`, `get_instance_obj` and
+`search_subinst` therefore find the source's children through it, and those children report the
+source's instance path. On a `ModuleCache` hit Genesis2 returns the instance from `new_as_son`
+without running `execute` (`UniqueModule.pm:1224-1239`). That instance starts with an empty
+`SubInstance_InstanceObj` (`UniqueModule.pm:242`), so `get_subinst('x')` on it fails. A
+`clone_inst` clone shares the source's lists in both engines (`UniqueModule.pm:306-317`).

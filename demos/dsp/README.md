@@ -292,15 +292,17 @@ wide history with any look-ahead reaches millions of nets quickly.
 | `gen` (default)           | elaborate every top in `TOPS`                                             |
 | `iir`, `intg`, `spec_mux` | elaborate one top                                                         |
 | `vlint`, `vlint-<top>`    | lint, with `VERILINT=verilator` (default) or `slang`                      |
-| `pylint`                  | `py_compile` the generated Python modules                                 |
+| `pylint`                  | `py_compile` the tops' generated Python modules                           |
 | `vlint-tb`                | lint each function testbench with `-Wall`, in every swept configuration   |
 | `pytest`                  | the Q format library in `lib/tests`; no simulator                         |
 | `lint`                    | `pylint`, `vlint` and `vlint-tb`                                          |
 | `sim`                     | run `SIM_TOP` (default `tb_intg`) once under `SIMULATOR`; `DUMP=1` traces |
 | `test`                    | `pytest`, plus every function and module under `TB_SIMS`; use `-j`        |
+| `make -k -j8 test`        | `test` past a failure, where without `-k` make starts no more jobs        |
 | `test-extra`              | re-run the whole suite under verilator                                    |
 | `test-smoke`              | every function and module in its default configuration, both simulators   |
 | `test-<name>`             | one function or module, e.g. `test-f_round`, `test-intg`                  |
+| `test-<name>.<k>`         | one configuration, `k` its position in `SWEEP_<name>` from 0              |
 | `plot`                    | `make plot FUNC=f_shright [CFG=IW=8:CW=4] [OUT=x.png]`                    |
 | `clean`                   | remove `build/` and the simulator intermediates                           |
 

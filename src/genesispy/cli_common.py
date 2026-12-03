@@ -1,9 +1,12 @@
 """argparse helpers shared by the ``genesispy`` and ``gvpy`` command lines:
-deprecated-alias registration and the comment-prefix validators."""
+deprecated-alias registration and the comment-prefix validators. Also the
+parameter options another program can offer, ``add_parameter_arguments`` and
+``parameter_kwargs``."""
 
 from __future__ import annotations
 
 import argparse
+from typing import Any
 
 from . import reporting
 
@@ -17,11 +20,28 @@ def _reset_deprecation_warnings() -> None:
     _warned_aliases.clear()
 
 
-def _emit_deprecation(prog: str, old: str, new: str) -> None:
+def _emit_deprecation_note(prog: str, old: str, note: str) -> None:
     if old in _warned_aliases:
         return
     _warned_aliases.add(old)
-    reporting.warning(f"{prog}: {old} is deprecated; use {new}")
+    reporting.warning(f"{prog}: {old} is deprecated; {note}")
+
+
+def _emit_deprecation(prog: str, old: str, new: str) -> None:
+    _emit_deprecation_note(prog, old, f"use {new}")
+
+
+class _DeprecatedNoopAction(argparse.Action):
+    """Deprecated flag that takes no value and leaves the namespace untouched."""
+
+    def __init__(self, option_strings, dest, *, note, prog="genesispy", **kw):
+        self._note = note
+        self._prog = prog
+        kw.setdefault("default", argparse.SUPPRESS)
+        super().__init__(option_strings, dest, nargs=0, help=argparse.SUPPRESS, **kw)
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        _emit_deprecation_note(self._prog, option_string, self._note)
 
 
 class _DeprecatedAliasAction(argparse.Action):
@@ -49,6 +69,11 @@ class _DeprecatedAliasAction(argparse.Action):
             setattr(namespace, self.dest, items)
         else:
             setattr(namespace, self.dest, values)
+
+
+PARAM_FOOTER_NOTE = (
+    "the parameter footer is on by default, use --no-param-footer to turn it off"
+)
 
 
 def _add_deprecated_alias(
@@ -130,3 +155,121 @@ def _output_comment_arg(raw: str):
             f"--output-comment {raw!r}: empty/whitespace-only comment prefix"
         )
     return raw
+
+
+PARAMETER_DESTS = (
+    "parameter", "json_cfg", "cfg", "defaults", "defaults_entry", "strict_unused",
+    "ignore_unused", "cfg_path", "src_path", "inc_path", "py_path", "py_import",
+)
+
+
+def add_parameter_arguments(parser, *, paths=None) -> None:
+    """Add the parameter, configuration and search-path options of the genesispy command.
+
+    The four *_path options and --py-import go to ``paths`` when given, else to ``parser``.
+    Options carry no default, so an option not given is None in the parsed namespace.
+    """
+    target = paths if paths is not None else parser
+    parser.add_argument(
+        "-p", "--parameter",
+        action="append",
+        metavar="NAME=VALUE",
+        help="Command-line parameter override (may be repeated).",
+    )
+    parser.add_argument(
+        "--defaults",
+        action="append",
+        metavar="FILE",
+        help=(
+            "Per-module parameter defaults: a .py file defining BLOCK_PARAMS, "
+            "or a .json file with the same tree; searched like --cfg. Outranked "
+            "by every other source. May be repeated."
+        ),
+    )
+    parser.add_argument(
+        "--defaults-entry",
+        dest="defaults_entry",
+        metavar="NAME",
+        help=(
+            "The top module reads --defaults entry NAME before its own; its "
+            "children are unaffected. NAME must be in a --defaults file."
+        ),
+    )
+    parser.add_argument(
+        "--strict-unused",
+        dest="strict_unused",
+        action="append",
+        metavar="KIND[,KIND...]",
+        help=(
+            "Report these unused-item kinds as errors and exit 3 before writing "
+            "output: overrides (--parameter, configure()), entries and keys "
+            "(--defaults), or all. May be repeated."
+        ),
+    )
+    parser.add_argument(
+        "--ignore-unused",
+        dest="ignore_unused",
+        action="append",
+        metavar="KIND[,KIND...]",
+        help=(
+            "Drop these unused-item kinds without a message: overrides "
+            "(--parameter, configure()), entries and keys (--defaults), or all. "
+            "May be repeated. A kind also named in --strict-unused is an error."
+        ),
+    )
+    parser.add_argument(
+        "-j", "--json-cfg",
+        dest="json_cfg",
+        metavar="FILE",
+        help=(
+            "Input JSON configuration file. "
+            "(Legacy XML configs: convert with genesispy-xml2json first.)"
+        ),
+    )
+    parser.add_argument(
+        "--cfg", "--py-cfg",
+        action="append",
+        metavar="FILE",
+        help="Input .cfg Python script (may be repeated). Alias: --py-cfg.",
+    )
+    target.add_argument(
+        "--cfg-path",
+        dest="cfg_path",
+        action="append",
+        metavar="DIR",
+        help="Search directory for --cfg/--json-cfg inputs (may be repeated).",
+    )
+    target.add_argument(
+        "--src-path",
+        dest="src_path",
+        action="append",
+        metavar="DIR",
+        help=".vpy/source search directory (may be repeated).",
+    )
+    target.add_argument(
+        "--inc-path",
+        dest="inc_path",
+        action="append",
+        metavar="DIR",
+        help="Include search directory (may be repeated).",
+    )
+    target.add_argument(
+        "--py-path",
+        dest="py_path",
+        action="append",
+        metavar="DIR",
+        help="Prepend DIR to sys.path before parsing (may be repeated).",
+    )
+    target.add_argument(
+        "--py-import",
+        dest="py_import",
+        action="append",
+        metavar="NAME",
+        help="Import a Python module before parsing (may be repeated).",
+    )
+
+
+def parameter_kwargs(options: argparse.Namespace) -> dict[str, Any]:
+    """Return the parameter options of a parsed namespace that were given, for expand()."""
+    values = {dest: getattr(options, dest, None) for dest in PARAMETER_DESTS}
+    return {dest: value for dest, value in values.items() if value is not None}

@@ -72,6 +72,13 @@ def test_clean_script_lists_named_products(tmp_path: Path) -> None:
         assert name in script, script
 
 
+def test_path_file_uncreatable_dir(tmp_path: Path, capsys) -> None:
+    (tmp_path / "f").write_text("")
+    rc = _run(tmp_path, [*_design(tmp_path), "--path", "f/x.path"])
+    err = capsys.readouterr().err
+    assert rc == 1 and "error:" in err and "Traceback" not in err, err
+
+
 # --- B24: a .cfg runtime error names file and line ------------------------------------
 
 def test_cfg_runtime_error_names_the_line(tmp_path: Path, capsys) -> None:

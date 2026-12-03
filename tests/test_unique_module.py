@@ -613,7 +613,8 @@ def test_unique_inst_rollback_restores_overwritten_outfile_entry() -> None:
 def test_ununique_inst_honours_scoped_cmdln_override() -> None:
     """A `--parameter top.child.X=2` scoped override must reach an
     `ununique_inst` descendant (parity with `unique_inst` /
-    `unique_inst_param`, which already route through `_resolve_params`).
+    `unique_inst_param`): the child's `parameter()` reads it through
+    `get_configuration_with_priority` at its own instance path.
     """
     class _ScopedCfg(StubConfigHandler):
         def cmdln_scoped_db_snapshot(self):
@@ -805,9 +806,13 @@ def test_duplicate_inst_name_different_parents_ok() -> None:
     class Mid(UniqueModule):
         pass
 
+    class OtherMid(UniqueModule):
+        pass
+
     top = Top(StubManager())
     a = top.unique_inst(Mid, "u_mid_a")
-    b = top.unique_inst(Mid, "u_mid_b")
+    # A second Mid would be a clone of the first and share its sub-instances.
+    b = top.unique_inst(OtherMid, "u_mid_b")
     # Both mid instances get the same inst_name child -> no error expected.
     a.unique_inst(Leaf, "u_leaf")
     b.unique_inst(Leaf, "u_leaf")

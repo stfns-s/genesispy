@@ -7,7 +7,6 @@ POSIX short flags. Departs from Genesis2's Perl single-dash long flags.
 from __future__ import annotations
 
 import argparse
-import keyword
 import os
 import re
 import shlex
@@ -15,18 +14,21 @@ import sys
 from typing import List, Optional, Sequence, Tuple
 
 from genesispy import __version__
-from genesispy import reporting
+from genesispy import cache, reporting
 from genesispy.reporting import warning
+from genesispy.cli_common import add_parameter_arguments
 from genesispy.cli_common import (  # noqa: F401 -- re-exported for callers and tests
+    PARAM_FOOTER_NOTE,
     _add_deprecated_alias,
+    _DeprecatedNoopAction,
     _comment_arg,
     _output_comment_arg,
     _emit_deprecation,
     _reset_deprecation_warnings,
     _warned_aliases,
 )
-from genesispy.config_handler import UNUSED_KINDS
 from genesispy.extensions import parse_extension_spec
+from genesispy.run_config import WIDEN_FORMS, RunConfig, normalise
 
 
 _LISTFILE_DIRECTIVES = {
@@ -58,7 +60,6 @@ def _build_parser() -> argparse.ArgumentParser:
     g_in.add_argument(
         "-i", "--input",
         action="append",
-        default=[],
         metavar="FILE",
         help="Source file to process (may be repeated).",
     )
@@ -66,7 +67,6 @@ def _build_parser() -> argparse.ArgumentParser:
         "-f", "--input-list",
         dest="input_list",
         action="append",
-        default=[],
         metavar="FILE",
         help=(
             "File containing a list of inputs (may be repeated). Each line "
@@ -85,14 +85,12 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     g_in.add_argument(
         "-t", "--top",
-        default=None,
         metavar="NAME",
         help="Name of the top module.",
     )
     g_in.add_argument(
         "--top-name",
         dest="top_name",
-        default=None,
         metavar="NAME",
         help=(
             "Emit the --top template as NAME, as generate_w_name(TOP, NAME) "
@@ -102,7 +100,6 @@ def _build_parser() -> argparse.ArgumentParser:
     g_in.add_argument(
         "--synth-top",
         dest="synth_top",
-        default=None,
         metavar="PATH",
         help=(
             "Synthesis-top instance: a top-level instance name "
@@ -114,12 +111,14 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_deprecated_alias(
         g_in, "--synthtop", "--synth-top", dest="synth_top", metavar="PATH"
     )
-    g_in.add_argument(
-        "-p", "--parameter",
-        action="append",
-        default=[],
-        metavar="NAME=VALUE",
-        help="Command-line parameter override (may be repeated).",
+    g_path = parser.add_argument_group("Search paths")
+    add_parameter_arguments(g_in, paths=g_path)
+    # The shared help suits expand() and gvpy, which accept a bare NAME=VALUE.
+    p_action = parser._option_string_actions["-p"]
+    p_action.metavar = "PATH.NAME=VALUE"
+    p_action.help = (
+        "Command-line parameter override (may be repeated). "
+        "A bare NAME=VALUE needs --params-global."
     )
     g_in.add_argument(
         "--params-global",
@@ -131,141 +130,37 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     g_in.add_argument(
-        "--defaults",
-        action="append",
-        default=[],
-        metavar="FILE",
-        help=(
-            "Per-module parameter defaults: a .py file defining BLOCK_PARAMS, "
-            "or a .json file with the same tree; searched like --cfg. Outranked "
-            "by every other source. May be repeated."
-        ),
-    )
-    g_in.add_argument(
-        "--defaults-entry",
-        dest="defaults_entry",
-        default=None,
-        metavar="NAME",
-        help=(
-            "The top module reads --defaults entry NAME before its own; its "
-            "children are unaffected. NAME must be in a --defaults file."
-        ),
-    )
-    g_in.add_argument(
-        "--strict-unused",
-        dest="strict_unused",
-        action="append",
-        default=[],
-        metavar="KIND[,KIND...]",
-        help=(
-            "Report these unused-item kinds as errors and exit 3 before writing "
-            "output: overrides (--parameter, configure()), entries and keys "
-            "(--defaults), or all. May be repeated."
-        ),
-    )
-    g_in.add_argument(
-        "--ignore-unused",
-        dest="ignore_unused",
-        action="append",
-        default=[],
-        metavar="KIND[,KIND...]",
-        help=(
-            "Drop these unused-item kinds without a message: overrides "
-            "(--parameter, configure()), entries and keys (--defaults), or all. "
-            "May be repeated. A kind also named in --strict-unused is an error."
-        ),
-    )
-    g_in.add_argument(
         "--verilog-default-widen-form",
         dest="verilog_default_widen_form",
-        choices=("concat", "cast"),
-        default="concat",
+        choices=WIDEN_FORMS,
         help=(
             "Default form of verilog.sext and verilog.pad_low: concat (default, "
             "Verilog-2005) or cast (SystemVerilog size cast). verilog.set_widen_form() "
             "and a call's form= override it."
         ),
     )
-    g_in.add_argument(
-        "-j", "--json-cfg",
-        dest="json_cfg",
-        default=None,
-        metavar="FILE",
-        help=(
-            "Input JSON configuration file. "
-            "(Legacy XML configs: convert with genesispy-xml2json first.)"
-        ),
-    )
     _add_deprecated_alias(
         g_in, "--json", "-j/--json-cfg", dest="json_cfg", metavar="FILE"
-    )
-    g_in.add_argument(
-        "--cfg", "--py-cfg",
-        action="append",
-        default=[],
-        metavar="FILE",
-        help="Input .cfg Python script (may be repeated). Alias: --py-cfg.",
     )
 
     # ------------------------------------------------------------------ #
     # Search paths                                                        #
     # ------------------------------------------------------------------ #
-    g_path = parser.add_argument_group("Search paths")
-    g_path.add_argument(
-        "--cfg-path",
-        dest="cfg_path",
-        action="append",
-        default=[],
-        metavar="DIR",
-        help="Search directory for --cfg/--json-cfg inputs (may be repeated).",
-    )
     _add_deprecated_alias(
         g_path, "--cfgpath", "--cfg-path", dest="cfg_path",
         kind="append", metavar="DIR",
-    )
-    g_path.add_argument(
-        "--src-path",
-        dest="src_path",
-        action="append",
-        default=[],
-        metavar="DIR",
-        help=".vpy/source search directory (may be repeated).",
     )
     _add_deprecated_alias(
         g_path, "--srcpath", "--src-path", dest="src_path",
         kind="append", metavar="DIR",
     )
-    g_path.add_argument(
-        "--inc-path",
-        dest="inc_path",
-        action="append",
-        default=[],
-        metavar="DIR",
-        help="Include search directory (may be repeated).",
-    )
     _add_deprecated_alias(
         g_path, "--includepath", "--inc-path", dest="inc_path",
         kind="append", metavar="DIR",
     )
-    g_path.add_argument(
-        "--py-path",
-        dest="py_path",
-        action="append",
-        default=[],
-        metavar="DIR",
-        help="Prepend DIR to sys.path before parsing (may be repeated).",
-    )
     _add_deprecated_alias(
         g_path, "--pythonpath", "--py-path", dest="py_path",
         kind="append", metavar="DIR",
-    )
-    g_path.add_argument(
-        "--py-import",
-        dest="py_import",
-        action="append",
-        default=[],
-        metavar="NAME",
-        help="Import a Python module before parsing (may be repeated).",
     )
     _add_deprecated_alias(
         g_path, "--pymodule", "--py-import", dest="py_import",
@@ -280,7 +175,6 @@ def _build_parser() -> argparse.ArgumentParser:
         "--out-type",
         dest="out_type",
         choices=("synth", "verif", "both"),
-        default="both",
         help="Which output flavour to emit (default: both).",
     )
     _add_deprecated_alias(
@@ -289,7 +183,6 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     g_out.add_argument(
         "--product",
-        default=None,
         metavar="FILE",
         help=(
             "Write Genesis2-style product file lists. --product FILE.ext "
@@ -302,7 +195,6 @@ def _build_parser() -> argparse.ArgumentParser:
     g_out.add_argument(
         "--vf-out",
         dest="vf_out",
-        default=None,
         metavar="FILE",
         help=(
             "Write a single Verilog file-list product to FILE "
@@ -314,13 +206,11 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     g_out.add_argument(
         "--depend",
-        default=None,
         metavar="FILE",
         help="Override the dependency-list output path (default: <top>.depend).",
     )
     g_out.add_argument(
         "--path",
-        default=None,
         metavar="FILE",
         help="Write the list of directories touched during elaboration to FILE.",
     )
@@ -329,24 +219,24 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     g_out.add_argument(
         "--log",
-        default="genesispy.log",
         metavar="FILE",
         help=(
-            "Tee error/warning messages to FILE (default genesispy.log, "
-            "lazy-opened on first error/warning). Mirrors Perl LogFileName "
+            "Tee error/warning messages and template tracebacks to FILE "
+            "(default genesispy.log). An existing regular file at FILE is "
+            "removed when the run starts, and FILE is created on the first "
+            "message, so a clean run leaves none. Mirrors Perl LogFileName "
             "(Manager.pm:103). Suppress by passing /dev/null."
         ),
     )
     g_out.add_argument(
         "--json-out",
         dest="json_out",
-        default=None,
         metavar="FILE",
         help=(
             "Write a HierarchyTop snapshot of the elaborated module tree. "
             "Produces three files: FILE (full), <stem>-small<ext> "
             "(no ImmutableParameters), <stem>-tiny<ext> "
-            "(only user-overridden params, priority >= EXTERNAL_PARAM_FILE), "
+            "(only parameters set by --json-cfg or --parameter), "
             "where <stem>/<ext> are splitext(FILE). "
             "Requires elaboration; skipped under --parse-only."
         ),
@@ -362,7 +252,6 @@ def _build_parser() -> argparse.ArgumentParser:
     g_dir.add_argument(
         "--out-dir",
         dest="out_dir",
-        default=None,
         metavar="DIR",
         help=(
             "Output directory (default: genesis_synth). When set, also "
@@ -375,7 +264,6 @@ def _build_parser() -> argparse.ArgumentParser:
     g_dir.add_argument(
         "--synth-dir",
         dest="synth_dir",
-        default=None,
         metavar="DIR",
         help=(
             "Directory for synth-tagged Verilog (default: --out-dir if "
@@ -385,7 +273,6 @@ def _build_parser() -> argparse.ArgumentParser:
     g_dir.add_argument(
         "--verif-dir",
         dest="verif_dir",
-        default=None,
         metavar="DIR",
         help=(
             "Directory for verif-tagged Verilog (default: --out-dir if "
@@ -400,21 +287,18 @@ def _build_parser() -> argparse.ArgumentParser:
     g_phase.add_argument(
         "--clean",
         action="store_true",
-        default=False,
         help="Delete generated files and exit.",
     )
     g_phase.add_argument(
         "--parse-only",
         dest="parse_only",
         action="store_true",
-        default=False,
         help="Run only the parse phase (.vpy -> generated .py).",
     )
     g_phase.add_argument(
         "--gen-only",
         dest="gen_only",
         action="store_true",
-        default=False,
         help="Skip the parse phase; expect generated .py files already present.",
     )
     _add_deprecated_alias(
@@ -425,14 +309,12 @@ def _build_parser() -> argparse.ArgumentParser:
         "--no-module-cache",
         dest="no_module_cache",
         action="store_true",
-        default=False,
         help="Disable the unique-module dedup cache (forces fresh modules).",
     )
     g_phase.add_argument(
         "--gen-raw",
         dest="gen_raw",
         action="store_true",
-        default=False,
         help=(
             "Also emit the unprocessed Verilog into raw_dir "
             "(./genesis_raw/ by default; relocated under --use-tmp)."
@@ -441,7 +323,6 @@ def _build_parser() -> argparse.ArgumentParser:
     g_phase.add_argument(
         "--raw-dir",
         dest="raw_dir",
-        default=None,
         metavar="DIR",
         help=(
             "Override the raw_dir location (default: ./genesis_raw). "
@@ -453,14 +334,12 @@ def _build_parser() -> argparse.ArgumentParser:
         "--use-tmp",
         dest="use_tmp",
         action="store_true",
-        default=False,
         help="Place work/raw directories under a /tmp scratch dir.",
     )
     g_phase.add_argument(
         "--keep-tmp",
         dest="keep_tmp",
         action="store_true",
-        default=False,
         help="Keep the /tmp scratch dir after exit (implies --use-tmp).",
     )
 
@@ -472,21 +351,21 @@ def _build_parser() -> argparse.ArgumentParser:
         "--extension",
         dest="extensions",
         action="append",
-        default=[],
         type=parse_extension_spec,
-        metavar="EXT_IN=EXT_OUT",
+        metavar="EXT_IN=EXT_OUT[:nolist][:comment=PREFIX]",
         help=(
             "Pair an input template extension with its emitted-Verilog "
             "extension (may be repeated). Defaults: .vpy=.v, .svpy=.sv. "
             "User entries override defaults; e.g. '--extension .vpy=.sv' "
-            "or '--extension .tvpy=.tv'."
+            "or '--extension .tvpy=.tv'. Suffix ':nolist' keeps the output out "
+            "of the file lists; ':comment=PREFIX' sets its line-comment prefix "
+            "(rest of the string, verbatim)."
         ),
     )
     g_tmpl.add_argument(
         "-sv", "--system-verilog",
         dest="system_verilog",
         action="store_true",
-        default=False,
         help="Shorthand for '--extension .vpy=.sv'.",
     )
     _add_deprecated_alias(
@@ -496,7 +375,6 @@ def _build_parser() -> argparse.ArgumentParser:
     g_tmpl.add_argument(
         "--source-comment",
         dest="source_comment",
-        default="//",
         type=_comment_arg,
         help=(
             "Line-comment prefix of the source/target language (default "
@@ -512,32 +390,34 @@ def _build_parser() -> argparse.ArgumentParser:
     g_tmpl.add_argument(
         "--output-comment",
         dest="output_comment",
-        default=None,
         type=_output_comment_arg,
         metavar="PREFIX | OPEN,CLOSE",
         help=(
             "Comment style for genesispy-emitted output comments (module "
-            "banner and the --stdout 'genesispy:' separator). A line prefix "
+            "banner, parameter footer and the --stdout 'genesispy:' separator). "
+            "A line prefix "
             "(e.g. '#') or a block form 'OPEN,CLOSE' (e.g. '/*,*/'). "
             "Defaults to --source-comment."
         ),
     )
     g_tmpl.add_argument(
-        "--param-footer",
+        "--no-param-footer",
         dest="param_footer",
-        action="store_true",
-        default=False,
+        action="store_false",
         help=(
-            "Append a comment block after each generated module listing every "
-            "resolved parameter with its value and the configuration source it "
-            "came from. Unlike the module banner, this is written after the "
-            "template body runs, so it sees the fully resolved parameter set."
+            "Do not append the comment block after each generated module that "
+            "lists every resolved parameter with its value and the "
+            "configuration source it came from."
         ),
+    )
+    g_tmpl.add_argument(
+        "--param-footer",
+        action=_DeprecatedNoopAction,
+        note=PARAM_FOOTER_NOTE,
     )
     g_tmpl.add_argument(
         "-j2", "--j2",
         action="store_true",
-        default=False,
         help=(
             "Parse templates with the j2 (Jinja2-like) flavour. Shares "
             "delimiters with stock Jinja2 -- '{%% stmt %%}' replaces "
@@ -558,10 +438,9 @@ def _build_parser() -> argparse.ArgumentParser:
         "--unq-style",
         dest="unq_style",
         choices=("numeric", "param"),
-        default="numeric",
         help=(
             "Module uniquification style: 'numeric' (default; foo_unq1) "
-            "or 'param' (foo_N4). Used by generate(...) dispatch."
+            "or 'param' (foo_N_4). Used by generate(...) dispatch."
         ),
     )
     _add_deprecated_alias(
@@ -571,14 +450,12 @@ def _build_parser() -> argparse.ArgumentParser:
     g_misc.add_argument(
         "-d", "--debug",
         type=int,
-        default=0,
         metavar="LEVEL",
         help="Debug verbosity level (default: 0).",
     )
     g_misc.add_argument(
         "--stdout",
         action="store_true",
-        default=False,
         help=(
             "Write generated Verilog to stdout instead of "
             "genesis_synth/genesis_verif. Skips .vlist/.depend/clean script "
@@ -672,6 +549,7 @@ def _expand_listfiles(
     *,
     ancestors: Optional[tuple] = None,
     processed: Optional[set] = None,
+    record: Optional[List[str]] = None,
 ) -> Tuple[List[str], List[str], List[str]]:
     """Recursively expand ``--input-list`` files.
 
@@ -688,6 +566,8 @@ def _expand_listfiles(
     ``ancestors`` is a tuple of realpaths on the current recursion stack, used
     to detect true cycles.  ``processed`` is a shared set of realpaths that
     have already been fully expanded, used to skip diamonds silently.
+    ``record`` receives every directive argument kept, joined to the directory the run joins
+    it to and otherwise as written, links and ``..`` unresolved.
     """
     if ancestors is None:
         ancestors = ()
@@ -729,16 +609,21 @@ def _expand_listfiles(
                 continue
             if directive is not None:
                 where = f"{abs_lf}:{lineno}"
-                tokens = [
-                    r for r in (_resolve_listfile_path(t, lf_dir, where) for t in tokens)
+                kept = [
+                    (r, os.path.join(lf_dir, os.path.expandvars(t)))
+                    for r, t in ((_resolve_listfile_path(t, lf_dir, where), t) for t in tokens)
                     if r is not None
                 ]
+                tokens = [r for r, _ in kept]
+                if record is not None:
+                    record.extend(n for _, n in kept)
             if directive is None or directive == "--input":
                 inputs.extend(tokens)
                 produced_inputs += len(tokens)
             elif directive == "--input-list":
                 sub_in, sub_src, sub_inc = _expand_listfiles(
-                    tokens, parser, ancestors=child_ancestors, processed=processed
+                    tokens, parser, ancestors=child_ancestors, processed=processed,
+                    record=record,
                 )
                 inputs.extend(sub_in)
                 srcpaths.extend(sub_src)
@@ -770,50 +655,29 @@ def _warn_duplicate_inputs(inputs: Sequence[str]) -> None:
             warning(f"--input: duplicate path {key} ({count} occurrences)")
 
 
-def _unused_kinds(parser: argparse.ArgumentParser, flag: str, specs: list[str]) -> frozenset[str]:
-    """The UNUSED_KINDS named by ``flag``'s comma lists, ``all`` expanded; an unknown kind
-    is a usage error."""
-    kinds = {k for spec in specs for k in spec.split(",") if k}
-    bad = sorted(kinds - {*UNUSED_KINDS, "all"})
-    if bad:
-        parser.error(f"{flag}: unknown kind {bad[0]!r}; "
-                     f"expected {', '.join(UNUSED_KINDS)} or all")
-    return frozenset(UNUSED_KINDS) if "all" in kinds else frozenset(kinds)
-
-
-def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
-    """Parse ``argv`` (defaults to ``sys.argv[1:]``) into a Namespace."""
+def parse_args(argv: Optional[Sequence[str]] = None) -> RunConfig:
+    """Parse ``argv`` (defaults to ``sys.argv[1:]``) into a RunConfig."""
     parser = _build_parser()
-    args = parser.parse_args(list(argv) if argv is not None else None)
+    args = parser.parse_args(
+        list(argv) if argv is not None else None, namespace=RunConfig()
+    )
     if args.parse_only and args.gen_only:
         parser.error("--parse-only and --gen-only are mutually exclusive")
     if args.keep_tmp:
         args.use_tmp = True
-    args.strict_unused = _unused_kinds(parser, "--strict-unused", args.strict_unused)
-    args.ignore_unused = _unused_kinds(parser, "--ignore-unused", args.ignore_unused)
-    if args.top_name is not None and (
-        not re.fullmatch(r"[A-Za-z_]\w*", args.top_name, re.ASCII)
-        or keyword.iskeyword(args.top_name)
-    ):
-        parser.error(f"--top-name: {args.top_name!r} is not a legal module name")
+    try:
+        normalise(args)
+    except ValueError as exc:
+        parser.error(str(exc))
     if args.raw_dir is not None and args.use_tmp:
         parser.error("--raw-dir is mutually exclusive with --use-tmp/--keep-tmp")
-    # -sv is shorthand for '--extension .vpy=.sv'. If the user already passed
-    # any explicit .vpy mapping with a different output extension, raise; if
-    # they passed exactly .vpy=.sv it's a redundant no-op.
-    if args.system_verilog:
-        vpy_outs = [out for (in_ext, out) in args.extensions if in_ext == ".vpy"]
-        non_sv = [out for out in vpy_outs if out != ".sv"]
-        if non_sv:
-            parser.error(
-                f"-sv requests '.vpy=.sv' but --extension .vpy={non_sv[0]} "
-                f"was also given; mappings conflict."
-            )
-        if not vpy_outs:
-            args.extensions.append((".vpy", ".sv"))
 
     if args.input_list:
-        extra_in, extra_src, extra_inc = _expand_listfiles(args.input_list, parser)
+        named: List[str] = []
+        extra_in, extra_src, extra_inc = _expand_listfiles(
+            args.input_list, parser, record=named
+        )
+        args.listfile_named = tuple(named)
         # -i entries first, then listfile contents in --input-list order.
         args.input = list(args.input) + extra_in
         args.src_path = list(args.src_path) + extra_src
@@ -825,19 +689,24 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     """CLI entry point.  Returns a process exit code."""
+    reporting.fix_console()
     args = parse_args(argv)
     # Local import to avoid a circular dep if Manager ever imports cli.
     from .manager import Manager
     from .reporting import GenesisPyError
 
-    try:
-        mgr = Manager(args)
-    except GenesisPyError as exc:
-        # Same one-line path execute() gives errors raised later on.
-        if not getattr(exc, "reported", False):
+    # An earlier run in this process leaves its modules and outputs in the caches. A run that
+    # template code starts during another run must not wipe the running elaboration's caches.
+    if not cache.RUN_ACTIVE:
+        cache.clear_all()
+    with cache.run_active():
+        try:
+            mgr = Manager(args)
+        except GenesisPyError as exc:
+            # Same one-line path execute() gives errors raised later on.
             reporting.error(str(exc), fatal=False)
-        return 1
-    return mgr.execute()
+            return 1
+        return mgr.execute()
 
 
 if __name__ == "__main__":  # pragma: no cover

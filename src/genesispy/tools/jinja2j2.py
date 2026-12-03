@@ -653,6 +653,7 @@ def _build_argparser() -> argparse.ArgumentParser:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    reporting.fix_console()
     if jinja2 is None:
         reporting.error(
             "genesispy-jinja2j2 requires the optional 'jinja2' dependency. "

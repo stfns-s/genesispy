@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 import pytest
@@ -13,6 +14,11 @@ from genesispy.template.parser import parse_vpy
 FIXTURES = Path(__file__).parent / "fixtures" / "parser"
 # One directory per case; a case is any directory holding an expected.py.
 CASES = sorted(p.name for p in FIXTURES.iterdir() if (p / "expected.py").is_file())
+
+
+def _syntax(case: str) -> str:
+    """A case directory named ``j2_*`` holds a j2-flavour template."""
+    return "j2" if case.startswith("j2_") else "genesis"
 
 
 def _normalise(text: str) -> str:
@@ -31,7 +37,7 @@ def _load_expected(case: str, input_path: Path) -> str:
 @pytest.mark.parametrize("case", CASES)
 def test_fixture_matches_expected(case: str) -> None:
     input_path = FIXTURES / case / "input.vpy"
-    actual = parse_vpy(str(input_path))
+    actual = parse_vpy(str(input_path), syntax=_syntax(case))
     expected = _load_expected(case, input_path)
     assert _normalise(actual) == _normalise(expected), (
         f"Mismatch for {case}\n--- actual ---\n{actual}\n--- expected ---\n{expected}"
@@ -41,7 +47,7 @@ def test_fixture_matches_expected(case: str) -> None:
 @pytest.mark.parametrize("case", CASES)
 def test_fixture_compiles(case: str) -> None:
     input_path = FIXTURES / case / "input.vpy"
-    src = parse_vpy(str(input_path))
+    src = parse_vpy(str(input_path), syntax=_syntax(case))
     # The emitted code is intended to live inside execute(), so it may use
     # 'self'.  Wrap it in a trivial function for compile().
     wrapped = "def _exec(self):\n" + "\n".join(
@@ -264,3 +270,81 @@ def test_line_directives_escape_quotes_in_path(tmp_path) -> None:
             matched = True
             break
     assert matched, "no line directive matched the regex"
+
+
+def _run(tmp_path: Path, template: str, *argv: str) -> tuple[int, str]:
+    """Run the command on ``template`` as top.vpy; return the exit status and top.v."""
+    from genesispy.cli import main
+
+    src = tmp_path / "top.vpy"
+    src.write_text(template)
+    out = tmp_path / "out"
+    rc = main(["-i", str(src), "-t", "top", "--out-dir", str(out),
+               "--raw-dir", str(tmp_path / "raw"), "--no-param-footer", *argv])
+    top = out / "top.v"
+    return rc, top.read_text() if top.is_file() else ""
+
+
+def test_triple_quoted_value(tmp_path) -> None:
+    rc, text = _run(tmp_path, '//; s = """abc\n//; def"""\nmodule top;\n// `repr(s)`\nendmodule\n')
+    assert rc == 0
+    assert "// 'abc\\ndef'\n" in text
+
+
+@pytest.mark.skipif(sys.version_info < (3, 14), reason="t-strings need Python 3.14")
+def test_triple_quoted_template_string_value(tmp_path) -> None:
+    rc, text = _run(tmp_path, '//; s = t"""abc\n//; def"""\nmodule top;\n// `s.strings`\n'
+                    'endmodule\n')
+    assert rc == 0
+    assert "// ('abc\\ndef',)\n" in text
+
+
+def test_triple_quoted_value_keeps_its_spacing(tmp_path) -> None:
+    rc, text = _run(tmp_path, "//; s = '''a\n//;   b\n//;\tc'''\nmodule top;\n// `repr(s)`\n"
+                    "endmodule\n")
+    assert rc == 0
+    assert "// 'a\\n  b\\n\\tc'\n" in text
+
+
+def test_backslash_continuation(tmp_path) -> None:
+    rc, text = _run(tmp_path, "//; x = 1 + \\\n//;     2\nmodule top;\n// `x`\nendmodule\n")
+    assert rc == 0
+    assert "// 3\n" in text
+
+
+def test_no_line_directive_inside_open_statement(tmp_path) -> None:
+    p = tmp_path / "t.vpy"
+    p.write_text("//; x = (1,\n//;     2)\n//; s = '''a\n//; b'''\n//; y = 1 + \\\n//;     2\n"
+                 "wire w;\n")
+    lines = [ln for ln in parse_vpy(str(p)).splitlines() if ln.startswith("# line")]
+    assert [ln.split()[2] for ln in lines] == ["1", "3", "5", "7"]
+
+
+def test_line_map_inside_multiline_statement(tmp_path, capsys) -> None:
+    rc, _ = _run(tmp_path, "module top;\n//; x = max(1,\n//;         2,\n//;         int('x'))\n"
+                 "endmodule\n")
+    assert rc != 0
+    err = capsys.readouterr().err
+    assert f'File "{tmp_path / "top.vpy"}", line 4' in err
+
+
+def test_triple_quoted_value_under_gvpy(tmp_path, capsys) -> None:
+    from genesispy.gvpy_cli import main
+
+    src = tmp_path / "top.vpy"
+    src.write_text('//; s = """abc\n//; def"""\nmodule top;\n// `repr(s)`\nendmodule\n')
+    assert main([str(src)]) == 0
+    assert "// 'abc\\ndef'\n" in capsys.readouterr().out
+
+
+def test_footer_maps_to_the_last_template_line(tmp_path) -> None:
+    from genesispy.template import emitter, runtime
+
+    vpy = tmp_path / "top.vpy"
+    vpy.write_text("module top;\n//; x = (1,\n//;     2)\nendmodule\n")
+    src = emitter.emit_module(str(vpy), parse_vpy(str(vpy)))
+    mapping = runtime.build_line_map(src)
+    rows = src.splitlines()
+    footer = next(i for i, ln in enumerate(rows, start=1) if "emit_param_footer()" in ln)
+    assert mapping[footer] == (str(vpy), 4)
+    assert max(line for _, line in mapping.values()) == 4

@@ -13,36 +13,56 @@ The integration layer wires up:
 
 from __future__ import annotations
 
-import argparse
 import atexit
 import importlib
-import importlib.util
 import os
 import shutil
 import sys
 import tempfile
 import traceback
+import types
 from typing import Callable, Dict, List, Optional, Type
 
 from . import cache, reporting
 from .reporting import GenesisPyError, ParseError, error
-from .extensions import build_extension_map
+from .extensions import ExtensionRegistry, match_suffix, name_suffix
+from .run_config import RunConfig
+from .template import emitter
 
 
-def _resolve_output_comment(args: argparse.Namespace):
+def _resolve_output_comment(args: RunConfig):
     """Return the resolved ``output_comment`` value from *args*.
 
     When ``--output-comment`` is absent (``None``), inherit ``source_comment``.
     """
-    oc = getattr(args, "output_comment", None)
-    return oc if oc is not None else getattr(args, "source_comment", "//")
+    oc = args.output_comment
+    return oc if oc is not None else args.source_comment
+
+
+def absolute_path(path: str) -> str:
+    """``os.path.abspath(path)``, unless a ``..`` in ``path`` follows a symlink: then ``path``
+    joined to the working directory with only its ``.`` and empty components dropped, since
+    collapsing ``..`` lexically names another file."""
+    full = path if os.path.isabs(path) else os.path.join(os.getcwd(), path)
+    parts = [p for p in full.split(os.sep) if p not in ("", ".")]
+    cur = os.sep
+    linked = False
+    for part in parts:
+        if part == "..":
+            if linked:
+                return os.sep + os.sep.join(parts)
+            cur = os.path.dirname(cur)
+        else:
+            cur = os.path.join(cur, part)
+            linked = linked or os.path.islink(cur)
+    return os.path.abspath(path)
 
 
 def find_file(
     name: str, paths: List[str], record: Optional[Callable[[str], None]] = None
 ) -> str:
-    """Return the absolute path of ``name``: as-is when absolute, otherwise
-    the first hit under ``paths``. ``record`` is called with each hit's
+    """Return the absolute path of ``name`` (:func:`absolute_path`): as-is when absolute,
+    otherwise the first hit under ``paths``. ``record`` is called with each hit's
     directory (``Manager.touched_dirs``). Raises ParseError on a miss,
     naming the search paths."""
     if os.path.isabs(name):
@@ -52,7 +72,7 @@ def find_file(
     for d in paths:
         candidate = os.path.join(d, name)
         if os.path.exists(candidate):
-            resolved = os.path.abspath(candidate)
+            resolved = absolute_path(candidate)
             if record is not None:
                 record(os.path.dirname(resolved))
             return resolved
@@ -64,17 +84,17 @@ def find_file(
 def resolve_cfg_path(
     name: str, cfg_path: List[str], record: Optional[Callable[[str], None]] = None
 ) -> str:
-    """Absolute or existing relative ``name`` as an absolute path, else the
-    first hit under ``cfg_path``, else ``name`` unchanged (the reader raises)."""
+    """Absolute or existing relative ``name`` as an absolute path (:func:`absolute_path`),
+    else the first hit under ``cfg_path``, else ``name`` unchanged (the reader raises)."""
     if os.path.isabs(name) or os.path.exists(name):
-        resolved = os.path.abspath(name)
+        resolved = absolute_path(name)
         if record is not None:
             record(os.path.dirname(resolved))
         return resolved
     for d in cfg_path:
         candidate = os.path.join(d, name)
         if os.path.exists(candidate):
-            resolved = os.path.abspath(candidate)
+            resolved = absolute_path(candidate)
             if record is not None:
                 record(os.path.dirname(resolved))
             return resolved
@@ -87,13 +107,12 @@ class Manager:
     See ``doc/interfaces.md`` for the authoritative attribute list.
     """
 
-    def __init__(self, args: argparse.Namespace) -> None:
-        # ``args`` is always built by ``cli.parse_args()`` which sets a
-        # ``default=`` for every flag; direct attribute access is safe.
+    def __init__(self, args: RunConfig) -> None:
+        # ``args`` is a RunConfig: every field exists, so read them directly.
         self.args = args
         self.top = args.top
         # --top-name: the name the top is emitted under; the template's otherwise.
-        self.top_name = getattr(args, "top_name", None) or args.top
+        self.top_name = args.top_name or args.top
         # synth_top default = None (Perl SynthTop=undef): without --synth-top,
         # every emitted file is tagged 'verif'.  Mirrors Manager.pm:89.
         self.synth_top = args.synth_top
@@ -109,14 +128,13 @@ class Manager:
         self.output_dir = out_dir_arg or "genesis_synth"
         self.synth_dir = synth_dir_arg or out_dir_arg or "genesis_synth"
         self.verif_dir = verif_dir_arg or out_dir_arg or "genesis_verif"
-        # build_extension_map raises ValueError on conflicts among args.extensions;
+        # from_specs raises ValueError on conflicts among args.extensions;
         # surface as GenesisPyError so the CLI prints a clean message.
         try:
-            self.extension_map = build_extension_map(
-                getattr(args, "extensions", []) or []
-            )
+            self.extensions = ExtensionRegistry.from_specs(args.extensions)
         except ValueError as exc:
             raise GenesisPyError(str(exc)) from exc
+        self.extension_map = self.extensions.map
 
         self.input_files = list(args.input)
         # Resolved input-template paths, recorded by parse_files; consumed
@@ -161,10 +179,10 @@ class Manager:
         self.py_imports = list(args.py_import)
         self.clean_flag = args.clean
         self.stdout_mode = args.stdout
-        self.syntax = "j2" if getattr(args, "j2", False) else "genesis"
-        self.source_comment = getattr(args, "source_comment", "//")
+        self.syntax = "j2" if args.j2 else "genesis"
+        self.source_comment = args.source_comment
         self.output_comment = _resolve_output_comment(args)
-        self.param_footer = bool(getattr(args, "param_footer", False))
+        self.param_footer = bool(args.param_footer)
 
         # Track every directory touched during elaboration for --path.
         self.touched_dirs: List[str] = []
@@ -179,7 +197,7 @@ class Manager:
                 )
         else:
             self._tmp_scratch = None
-            self.raw_dir = getattr(args, "raw_dir", None) or "genesis_raw"
+            self.raw_dir = args.raw_dir or "genesis_raw"
 
         # reporting._LOG_FH is a process global: one Manager per process, same
         # single-threading caveat as cache.MODULE_CACHE.
@@ -255,14 +273,25 @@ class Manager:
         Unknown extensions raise :class:`ParseError` -- the parser would
         reject them anyway, but tripping here gives a uniform error path.
         """
-        ext = os.path.splitext(path)[1].lower()
-        try:
-            return self.extension_map[ext]
-        except KeyError:
+        ext = match_suffix(path, self.extension_map)
+        if ext is None:
             allowed = ", ".join(sorted(self.extension_map.keys())) or "<none>"
             raise ParseError(
-                f"{path}: unsupported extension {ext!r}; expected {allowed}."
-            ) from None
+                f"{path}: unsupported extension {os.path.splitext(path)[1].lower()!r}; "
+                f"expected {allowed}."
+            )
+        return self.extension_map[ext]
+
+    def _module_name(self, path: str) -> str:
+        """The module name of template ``path``: its sanitised file name less the extension
+        :func:`name_suffix` gives."""
+        return emitter.module_name_from_path(path, name_suffix(path, self.extension_map))
+
+    def _raw_stem(self, path: str) -> str:
+        """The file name of ``path`` less the extension :func:`name_suffix` gives, unsanitised."""
+        base = os.path.basename(path)
+        suffix = name_suffix(path, self.extension_map)
+        return base[: -len(suffix)] if suffix else os.path.splitext(base)[0]
 
     def parse_files(self) -> None:
         """Parse every input template and write a generated .py module."""
@@ -270,8 +299,23 @@ class Manager:
 
         for src in self.input_files:
             py_path = self._write_generated(self.find_file(src))
-            stem = os.path.splitext(os.path.basename(src))[0]
-            self._generated_modules[stem] = py_path
+            self._generated_modules[self._module_name(src)] = py_path
+
+    def _misnamed(
+        self, what: str, name: str, src: str, *, searched: bool = False
+    ) -> Optional[GenesisPyError]:
+        """The error for asking for ``src`` by a ``name`` other than its module name, or None.
+
+        ``searched`` marks a file found on the search path, which is looked up under its raw stem.
+        """
+        legal = self._module_name(src)
+        if legal == name:
+            return None
+        base = os.path.basename(src)
+        msg = f"{what} {name!r}: the module of {base} is named {legal!r}"
+        if searched:
+            msg += f", and {base} must be given as an input to be used under that name"
+        return GenesisPyError(msg)
 
     def _write_generated(self, path: str) -> str:
         """Parse one template into ``raw_dir`` and record it for ``.depend``.
@@ -279,11 +323,9 @@ class Manager:
         Raises ParseError when its sanitised stem is already owned by a
         different source (``a-b.vpy`` and ``a_b.vpy`` both become ``a_b``).
         """
-        from .template import emitter
-
-        stem = emitter.module_name_from_path(path)
+        stem = self._module_name(path)
         owner = self._stem_owner.get(stem)
-        if owner is not None and os.path.abspath(owner) != os.path.abspath(path):
+        if owner is not None and absolute_path(owner) != absolute_path(path):
             raise ParseError(
                 f"{path}: generated module name {stem!r} is already taken by {owner}; "
                 "two templates cannot share a sanitised stem"
@@ -300,25 +342,30 @@ class Manager:
         )
 
     def _import_generated(self, name: str, py_path: str) -> Type:
-        """Import a generated .py file and return the class it defines as ``name``.
+        """Load a generated .py file and return the class it defines as ``name``.
 
-        Adds ``self.raw_dir`` to :data:`sys.path` for the duration of the
-        import so user code in the generated module can reach sibling
-        generated modules via plain ``import``.
+        The source text is compiled and executed directly, so no bytecode file
+        is read or written: a ``.pyc`` is checked only on source size and
+        whole-second mtime and could hide an edit. Adds ``self.raw_dir`` to
+        :data:`sys.path` for the duration of the load so user code in the
+        generated module can reach sibling generated modules via plain
+        ``import``.
         """
         raw_abs = os.path.abspath(self.raw_dir)
         added = raw_abs not in sys.path
         if added:
             sys.path.insert(0, raw_abs)
         try:
-            mod_name = f"_gpy_generated_{name}"
-            spec = importlib.util.spec_from_file_location(mod_name, py_path)
-            if spec is None or spec.loader is None:
+            try:
+                with open(py_path, "rb") as fh:
+                    source = fh.read()
+            except OSError as exc:
                 raise GenesisPyError(
-                    f"Failed to load generated module from {py_path}"
-                )
-            module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(module)
+                    f"Failed to load generated module from {py_path}: {exc}"
+                ) from exc
+            module = types.ModuleType(f"_gpy_generated_{name}")
+            module.__file__ = py_path
+            exec(compile(source, py_path, "exec", dont_inherit=True), module.__dict__)
             cls = getattr(module, name, None)
             if cls is None:
                 raise GenesisPyError(
@@ -343,6 +390,11 @@ class Manager:
 
         py_path = self._generated_modules.get(self.top)
         if py_path is None:
+            for src in self.input_files:
+                if self._raw_stem(src) == self.top:
+                    err = self._misnamed("Top module", self.top, src)
+                    if err is not None:
+                        raise err
             raise GenesisPyError(
                 f"Top module '{self.top}' has no generated .py file; "
                 f"known: {sorted(self._generated_modules)}"
@@ -363,8 +415,11 @@ class Manager:
         py_path = self._generated_modules.get(name)
         if py_path is None:
             for src in self.input_files:
-                stem = os.path.splitext(os.path.basename(src))[0]
-                if stem == name:
+                if self._raw_stem(src) == name:
+                    err = self._misnamed("Module", name, src)
+                    if err is not None:
+                        raise err
+                if self._module_name(src) == name:
                     py_path = self._write_generated(self.find_file(src))
                     self._generated_modules[name] = py_path
                     break
@@ -382,6 +437,9 @@ class Manager:
                     path = self.find_file(candidate, search_paths)
                 except (FileNotFoundError, GenesisPyError):
                     continue
+                err = self._misnamed("Module", name, path, searched=True)
+                if err is not None:
+                    raise err
                 py_path = self._write_generated(path)
                 self._generated_modules[name] = py_path
                 break
@@ -437,7 +495,7 @@ class Manager:
         """The template file that ``name`` would resolve to (an ``--input``
         stem, or ``<name><ext>`` on the search paths), or None."""
         for src in self.input_files:
-            if os.path.splitext(os.path.basename(src))[0] == name:
+            if self._module_name(src) == name:
                 return src
         for in_ext in self.extension_map:
             try:
@@ -472,7 +530,8 @@ class Manager:
 
         ch = _wrap("ConfigHandler init", ConfigHandler, self)
         if self.json_cfg:
-            _wrap("read_json", ch.read_json, self._resolve_cfg_path(self.json_cfg))
+            _wrap("read_json", ch.read_json, self._resolve_cfg_path(self.json_cfg),
+                  self.json_cfg)
         for cfg in self.cfg_files:
             resolved = self._resolve_cfg_path(cfg)
             _wrap(f"read_cfg ({cfg})", ch.read_cfg, resolved, where=resolved)
@@ -481,7 +540,15 @@ class Manager:
         self.cfg_handler = ch
 
     def gen_verilog(self) -> None:
-        """Elaborate ``self.top``: load class, instantiate, execute."""
+        """Elaborate ``self.top`` and write the outputs."""
+        self.elaborate()
+        self.flush_outputs()
+
+    def elaborate(self) -> None:
+        """Elaborate ``self.top`` in memory: load class, instantiate, execute.
+
+        Writes no output file. Raises on a strict unused item.
+        """
         from . import user_config
 
         self._ensure_cfg_handler()
@@ -501,32 +568,37 @@ class Manager:
             error(f"--top-name {self.top_name}: a submodule is also emitted as "
                   f"{self.top_name!r}", cls=reporting.ElaborationError)
 
-        strict = getattr(self.args, "strict_unused", frozenset())
-        ignore = getattr(self.args, "ignore_unused", frozenset())
-        n_strict = 0
+        strict = self.args.strict_unused
+        ignore = self.args.ignore_unused
+        items: list[tuple[str, str]] = []
         for kind, msg in self.cfg_handler.report_unused():
             if kind in strict:
-                reporting.error(msg, fatal=False)
-                n_strict += 1
-            elif kind in ignore:
-                continue
-            else:
-                reporting.warning(msg)
-        if n_strict:
-            exc = reporting.UnusedError(f"{n_strict} unused item(s) under --strict-unused")
-            exc.reported = True
-            raise exc
-        self.flush_outputs()
+                items.append(("error", msg))
+            elif kind not in ignore:
+                items.append(("warning", msg))
+        strict_msgs = [msg for level, msg in items if level == "error"]
+        if strict_msgs:
+            unused = reporting.UnusedError(
+                f"{len(strict_msgs)} unused item(s) under --strict-unused"
+            )
+            unused.items = items
+            for msg in strict_msgs:
+                unused.add_note(msg)
+            raise unused
+        for _, msg in items:
+            reporting.warning(msg)
 
     def flush_outputs(self) -> None:
         """Write the in-memory Verilog cache to disk + lists + clean script.
 
         Also dumps the resolved configuration tree to ``--json-out`` if
-        passed.
+        passed, before the file lists, so a failing dump leaves the
+        ``.depend`` target untouched.
 
         When ``--stdout`` is set, the Verilog cache is concatenated to
         ``sys.stdout`` instead and the file-list / clean-script writers
-        are skipped. The transient ``raw_dir`` is removed.
+        are skipped. The transient ``raw_dir`` is removed by the rule of
+        ``output_writer.remove_raw_dir``.
         """
         from . import output_writer
 
@@ -534,14 +606,15 @@ class Manager:
 
         if self.stdout_mode:
             output_writer.dump_to_stdout(self)
-            if self.raw_dir and os.path.isdir(self.raw_dir):
-                shutil.rmtree(self.raw_dir, ignore_errors=True)
+            output_writer.remove_raw_dir(self)
+            self._write_json_out()
         else:
             written = output_writer.flush_to_disk(self)
+            self._write_json_out()
             output_writer.write_file_lists(
                 self, written, emit_vlist=self.product_file is None
             )
-            output_writer.write_clean_script(self)
+            output_writer.write_clean_script(self, written)
             if self.product_file:
                 output_writer.write_product_lists(
                     self, written, self.product_file,
@@ -550,12 +623,12 @@ class Manager:
             if self.path_file:
                 output_writer.write_pathfile(self, self.path_file)
 
-        if self.cfg_handler is not None:
-            if self.json_out:
-                try:
-                    self.cfg_handler.write_json(self.json_out, self._top_inst)
-                except Exception as exc:
-                    raise GenesisPyError(f"write_json failed: {exc}") from exc
+    def _write_json_out(self) -> None:
+        if self.cfg_handler is not None and self.json_out:
+            try:
+                self.cfg_handler.write_json(self.json_out, self._top_inst)
+            except Exception as exc:
+                raise GenesisPyError(f"write_json failed: {exc}") from exc
 
     def _populate_outfile_tags(self) -> None:
         """Walk the elaborated instance tree and fill ``cache.OUTFILE_TAGS``.
@@ -567,6 +640,8 @@ class Manager:
         """
         cache.OUTFILE_TAGS.clear()
         cache.OUTFILE_ORDER.clear()
+        cache.OUTFILE_COMMENT.clear()
+        cache.OUTFILE_UNLISTED.clear()
         if self._top_inst is None:
             return
 
@@ -589,11 +664,30 @@ class Manager:
             if fname is None:
                 continue
             tag = "synth" if is_synth else "verif"
+            # Side files first: one may hold a package that the own output imports.
+            for side in inst._side_files:
+                # A rolled-back duplicate may have written through this instance.
+                if side not in cache.SIDE_FILES:
+                    continue
+                _promote(side, tag)
+                if not cache.SIDE_FILES[side]["listed"]:
+                    cache.OUTFILE_UNLISTED.add(side)
             _promote(fname, tag)
+            style = inst._comment_style()
+            differs = style != self.output_comment
+            if differs:
+                cache.OUTFILE_COMMENT[fname] = style
             # Synonym output files share the source module's extension.
             suffix = getattr(type(inst), "_OUTPUT_SUFFIX", ".v")
+            unlisted = not self.extensions.listed(type(inst)._INPUT_EXT)
+            if unlisted:
+                cache.OUTFILE_UNLISTED.add(fname)
             for syn in inst._synonyms:
                 _promote(f"{syn}{suffix}", tag)
+                if unlisted:
+                    cache.OUTFILE_UNLISTED.add(f"{syn}{suffix}")
+                if differs:
+                    cache.OUTFILE_COMMENT[f"{syn}{suffix}"] = style
 
     def clean(self) -> None:
         """Delete generated output directories, lists and named products."""
@@ -605,37 +699,40 @@ class Manager:
     # Engine entry point
     # ------------------------------------------------------------------
     def execute(self) -> int:
-        """End-to-end orchestration."""
-        if self.clean_flag:
-            self.clean()
-            return 0
-
-        if not self.input_files and not self.gen_only:
-            error(
-                "no input files: pass --input / --input-list, --gen-only, or --clean",
-                fatal=False,
-            )
-            return 1
-
-        try:
-            if not self.gen_only:
-                self.parse_files()
-            else:
-                self._discover_generated_modules()
-            if self.parse_only:
+        """End-to-end orchestration, run inside ``cache.run_active()``."""
+        with cache.run_active():
+            if self.clean_flag:
+                self.clean()
                 return 0
-            self.gen_verilog()
-        except reporting.UnusedError:
-            return 3
-        except GenesisPyError as exc:
-            # reporting.error() already wrote the message to stderr before
-            # raising; only report the ones raised directly at a call site.
-            if not getattr(exc, "reported", False):
+
+            if not self.input_files and not self.gen_only:
+                error(
+                    "no input files: pass --input / --input-list, --gen-only, or --clean",
+                    fatal=False,
+                )
+                return 1
+
+            try:
+                if not self.gen_only:
+                    self.parse_files()
+                else:
+                    self._discover_generated_modules()
+                if self.parse_only:
+                    return 0
+                self.gen_verilog()
+            except reporting.UnusedError as exc:
+                for level, msg in exc.items:
+                    if level == "error":
+                        error(msg, fatal=False)
+                    else:
+                        reporting.warning(msg)
+                return 3
+            except GenesisPyError as exc:
                 error(str(exc), fatal=False)
-            return 1
-        except Exception as exc:  # noqa: BLE001 -- remap user-code traceback
-            # Rewrite frames to .vpy positions; falls back when no LINE_MAP entry.
-            from .template.runtime import remap_traceback
-            sys.stderr.write(remap_traceback(exc))
-            return 1
-        return 0
+                return 1
+            except Exception as exc:  # noqa: BLE001 -- remap user-code traceback
+                # Rewrite frames to .vpy positions; falls back when no LINE_MAP entry.
+                from .template.runtime import remap_traceback
+                reporting.write_traceback(remap_traceback(exc))
+                return 1
+            return 0

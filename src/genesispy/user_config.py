@@ -38,9 +38,13 @@ Notes
 from __future__ import annotations
 
 import builtins
+import hashlib
 import os
 from contextlib import contextmanager
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterator, Optional
+
+from .extensions import match_suffix
 
 if TYPE_CHECKING:  # pragma: no cover
     from .manager import Manager
@@ -119,6 +123,12 @@ def _print_configuration() -> str:
 # ---------------------------------------------------------------------------
 # Include
 # ---------------------------------------------------------------------------
+# include() snippets keyed by (absolute path, content SHA-256, syntax, comment, registered
+# extensions), each a dict from the path spelling a call gave to (parsed source, line map, code
+# object). Cleared with the pyinclude state.
+_INCLUDE_CODE: dict = {}
+
+
 def _include(path: str) -> None:
     """Parse the ``.vpy`` file at ``path`` and exec it in the current module.
 
@@ -145,11 +155,29 @@ def _include(path: str) -> None:
     from . import cache
 
     cache.INCLUDED_FILES.append(resolved)
-    src = parse_vpy(resolved, allowed, syntax=syntax, comment=comment)
-    # Register a line map so tracebacks from the included .vpy point at the
-    # author's source lines, not the generated Python.
-    runtime.register_line_map(resolved, runtime.build_line_map(src))
-    code = compile(src, resolved, "exec")
+    # A template may change the working directory, so a relative path is no key. A template
+    # may also rewrite the snippet, so its content is part of the key.
+    digest = hashlib.sha256(Path(resolved).read_bytes()).hexdigest()
+    key = (os.path.abspath(resolved), digest, syntax, comment, allowed)
+    spellings = _INCLUDE_CODE.get(key)
+    if spellings is None:
+        src = parse_vpy(resolved, allowed, syntax=syntax, comment=comment)
+        line_map = runtime.build_line_map(src, tail=False)
+        spellings = _INCLUDE_CODE[key] = {resolved: (src, line_map, None)}
+    # A traceback shows the path this call gave, so each spelling has its own map and code.
+    if resolved not in spellings:
+        first, (src, line_map, _) = next(iter(spellings.items()))
+        line_map = {
+            n: (resolved if f == first else f, ln) for n, (f, ln) in line_map.items()
+        }
+        spellings[resolved] = (src, line_map, None)
+    src, line_map, code = spellings[resolved]
+    # Registered on every call, since clear_line_maps may run without clearing this cache, and
+    # before compile, so a SyntaxError maps to the snippet's line.
+    runtime.register_line_map(resolved, line_map)
+    if code is None:
+        code = compile(src, resolved, "exec")
+        spellings[resolved] = (src, line_map, code)
     mod = _current_module()
     g: dict = {
         "self": mod,
@@ -172,8 +200,9 @@ _PINCLUDE_WARNED = False
 
 
 def _reset_pyinclude_state() -> None:
-    """Clear the compile cache and the one-time pinclude warning."""
+    """Clear the include and pyinclude compile caches and the one-time pinclude warning."""
     global _PINCLUDE_WARNED
+    _INCLUDE_CODE.clear()
     _PYINCLUDE_CODE.clear()
     _PINCLUDE_WARNED = False
 
@@ -205,9 +234,9 @@ def _make_pyinclude(ns: dict) -> Any:
         from .reporting import ParseError
 
         resolved = _resolve_pyinclude(path)
-        ext = os.path.splitext(resolved)[1].lower()
         ext_map = getattr(_active_manager, "extension_map", None) or {}
-        if ext in ext_map:
+        ext = match_suffix(resolved, ext_map)
+        if ext is not None:
             raise ParseError(
                 f"pyinclude: {path!r} is a template ({ext}); "
                 "use include() for templates"

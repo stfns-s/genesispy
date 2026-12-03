@@ -105,3 +105,140 @@ class _StubMgr:
         self.no_module_cache = True
         self.gen_raw = False
         self.touched_dirs: list = []
+
+
+def _j2_body(tmp_path, src: str) -> list:
+    """Verilog lines a j2 template emits, without the banner comments."""
+    path = tmp_path / "top.vpy"
+    path.write_text(src)
+    py = emitter.write_module(str(path), str(tmp_path / "out"), output_suffix=".v", syntax="j2")
+    inst = _import_generated(py, f"_g_{tmp_path.name}").top(_StubMgr())
+    inst.execute()
+    text = inst._outfile_handle.getvalue()
+    return [ln for ln in text.splitlines() if ln.strip() and not ln.startswith("//")]
+
+
+@pytest.mark.parametrize(
+    "src, body",
+    [
+        (
+            """\
+module top;
+{% for i in range(2): %}
+{%     if i == 0: %}
+wire first;
+{%     # end if %}
+{% endfor %}
+wire after;
+endmodule
+""",
+            ["module top;", "wire first;", "wire after;", "endmodule"],
+        ),
+        (
+            """\
+module top;
+{% for i in range(2): %}
+{%     try: %}
+wire t{{ i }};
+{%     except ValueError: %}
+{%         pass %}
+{%     # endtry %}
+{% endfor %}
+wire after;
+endmodule
+""",
+            ["module top;", "wire t0;", "wire t1;", "wire after;", "endmodule"],
+        ),
+        (
+            """\
+module top;
+{% for i in range(2): %}
+{%     if i == 0: %}
+wire a;
+{% endif %}
+wire b{{ i }};
+{% endfor %}
+endmodule
+""",
+            ["module top;", "wire a;", "wire b0;", "wire b1;", "endmodule"],
+        ),
+        (
+            """\
+module top;
+{% for i in range(2): %}
+{%     if i == 0: %}
+wire a;
+{%     # the if ends here %}
+{%     endif %}
+wire b{{ i }};
+{% endfor %}
+endmodule
+""",
+            ["module top;", "wire a;", "wire b0;", "wire b1;", "endmodule"],
+        ),
+        (
+            """\
+module top;
+{% for k in range(1): %}
+{%     if k == 1: %}
+{%         for j in range(2): %}
+wire x{{ j }};
+{%     else: %}
+wire y;
+{%     endif %}
+wire z;
+{% endfor %}
+endmodule
+""",
+            ["module top;", "wire y;", "wire z;", "endmodule"],
+        ),
+        (
+            """\
+module top;
+{% for i in range(2): %}
+{%     for j in range(2): %}
+wire w{{ i }}{{ j }};
+{% endfor %}
+wire m{{ i }};
+{% endfor %}
+endmodule
+""",
+            ["module top;", "wire w00;", "wire w01;", "wire m0;", "wire w10;", "wire w11;",
+             "wire m1;", "endmodule"],
+        ),
+        (
+            """\
+module top;
+{% for i in range(2): %}
+{%
+    x = i
+%}
+wire a{{ x }};
+{% endfor %}
+endmodule
+""",
+            ["module top;", "wire a0;", "wire a1;", "endmodule"],
+        ),
+        (
+            """\
+module top;
+{% for i in range(2): %}
+wire a{{ i }};
+{%
+    x = i
+%}
+{% endfor %}
+wire after;
+endmodule
+""",
+            ["module top;", "wire a0;", "wire a1;", "wire after;", "endmodule"],
+        ),
+    ],
+    ids=["comment_close", "try_close", "endif_unindented", "comment_before_endif",
+         "else_after_unclosed_for", "nested_for_unindented_closes", "multiline_leading_blank",
+         "multiline_leading_blank_last"],
+)
+def test_j2_lower_indent_directive_closes_deeper_blocks(tmp_path, src, body):
+    """A block closed by a lower-indent directive leaves the stack, so the
+    keyword close after it ends the enclosing loop."""
+    assert _j2_body(tmp_path, src) == body

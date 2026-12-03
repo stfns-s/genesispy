@@ -8,15 +8,11 @@ import os
 import pytest
 
 from genesispy import config_handler
-
-
-class _Args:
-    parameter = []
-    unq_style = None
+from genesispy.run_config import RunConfig
 
 
 class _Mgr:
-    args = _Args()
+    args = RunConfig()
 
     def _resolve_cfg_path(self, name):
         return None
@@ -26,7 +22,7 @@ class _MgrWithCfgPath:
     """Minimal manager exposing _resolve_cfg_path against a list of dirs."""
 
     def __init__(self, cfg_path):
-        self.args = _Args()
+        self.args = RunConfig()
         self.cfg_path = list(cfg_path)
         self.touched_dirs: list[str] = []
 
@@ -65,7 +61,7 @@ def test_include_xml_rejected(tmp_path):
 def test_include_dispatches_json(tmp_path):
     json_p = tmp_path / "data.json"
     json_p.write_text(json.dumps({
-        "HierarchyTop": {"Parameters": [{"Name": "BAR", "__Val__": 22}]}
+        "HierarchyTop": {"InstanceName": "top", "Parameters": [{"Name": "BAR", "__Val__": 22}]}
     }))
     cfg_p = tmp_path / "main.cfg"
     cfg_p.write_text(f"include({str(json_p)!r})\n")
@@ -78,7 +74,7 @@ def test_include_dispatches_json(tmp_path):
 def test_include_dispatches_uppercase_extension(tmp_path):
     json_p = tmp_path / "data.JSON"
     json_p.write_text(json.dumps({
-        "HierarchyTop": {"Parameters": [{"Name": "BAZ", "__Val__": 33}]}
+        "HierarchyTop": {"InstanceName": "top", "Parameters": [{"Name": "BAZ", "__Val__": 33}]}
     }))
     cfg_p = tmp_path / "main.cfg"
     cfg_p.write_text(f"include({str(json_p)!r})\n")
@@ -103,11 +99,11 @@ def test_include_json_then_json_merges(tmp_path):
     """Repeated JSON includes deep-merge into the same `_param_db`."""
     json_a = tmp_path / "a.json"
     json_a.write_text(json.dumps({
-        "HierarchyTop": {"Parameters": [{"Name": "FROM_A", "__Val__": 1}]}
+        "HierarchyTop": {"InstanceName": "top", "Parameters": [{"Name": "FROM_A", "__Val__": 1}]}
     }))
     json_b = tmp_path / "b.json"
     json_b.write_text(json.dumps({
-        "HierarchyTop": {"Parameters": [{"Name": "FROM_B", "__Val__": 2}]}
+        "HierarchyTop": {"InstanceName": "top", "Parameters": [{"Name": "FROM_B", "__Val__": 2}]}
     }))
     cfg_p = tmp_path / "main.cfg"
     cfg_p.write_text(
@@ -140,7 +136,7 @@ def test_include_relative_json_resolves_via_cfgpath(tmp_path):
     cfgs = tmp_path / "cfgs"
     cfgs.mkdir()
     (cfgs / "data.json").write_text(json.dumps({
-        "HierarchyTop": {"Parameters": [{"Name": "S", "__Val__": 5}]}
+        "HierarchyTop": {"InstanceName": "top", "Parameters": [{"Name": "S", "__Val__": 5}]}
     }))
     outer = tmp_path / "outer.cfg"
     outer.write_text("include('data.json')\n")

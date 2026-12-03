@@ -8,12 +8,15 @@ They verify:
   - Grandchild fixpoint: variants of Foo that differ only by which Bar they instantiate
     get distinct ranks after fixpoint refinement.
   - Sentinel __U? is assigned for referenced-but-undefined variants.
+  - Preprocessor polarity, else branches, string whitespace and signal names stay compared.
 """
 
 from __future__ import annotations
 
 import sys
 from pathlib import Path
+
+import pytest
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -301,3 +304,53 @@ endmodule
     assert vmap.get("Foo_unq99") == "Foo__U?", (
         f"Expected Foo_unq99 -> 'Foo__U?', got {vmap.get('Foo_unq99')!r}\nfull map: {vmap}"
     )
+
+
+# ---------------------------------------------------------------------------
+# Content the normaliser must keep
+# ---------------------------------------------------------------------------
+
+
+def _norm(text: str, bases: set) -> str:
+    return normalize(text, bases, build_variant_map([text], bases))
+
+
+def test_ifdef_polarity_is_compared() -> None:
+    body = "module top ();\n`{} SIMULATION\n   int seed;\n`endif\nendmodule\n"
+    a = body.format("ifdef")
+    b = body.format("ifndef")
+    assert _norm(a, {"top"}) != _norm(b, {"top"})
+
+
+def test_else_branch_is_compared() -> None:
+    body = (
+        "module top ();\n"
+        "`ifdef VCS\n"
+        "   $value$plusargs(\"seed=%d\", seed);\n"
+        "`else\n"
+        "   void'($value$plusargs(\"seed=%d\", {}));\n"
+        "`endif\n"
+        "endmodule\n"
+    )
+    a = body.format("seed")
+    b = body.format("BROKEN_SIGNAL")
+    assert _norm(a, {"top"}) != _norm(b, {"top"})
+
+
+def test_string_literal_whitespace_is_compared() -> None:
+    body = 'module top ();\ninitial $display("{}");\nendmodule\n'
+    a = body.format("a b")
+    b = body.format("a   b")
+    assert _norm(a, {"top"}) != _norm(b, {"top"})
+
+
+@pytest.mark.parametrize("with_map", [False, True], ids=["blind", "map"])
+def test_signal_with_base_prefix_is_not_a_variant(with_map: bool) -> None:
+    body = "module top ();\nlogic {0};\nassign {0} = 1'b0;\nendmodule\n"
+    a = body.format("wallace_out_q")
+    b = body.format("wallace_in_q")
+    bases = {"top", "wallace"}
+    if with_map:
+        assert _norm(a, bases) != _norm(b, bases)
+    else:
+        assert normalize(a, bases) != normalize(b, bases)

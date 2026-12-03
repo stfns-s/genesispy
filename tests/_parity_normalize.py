@@ -27,7 +27,7 @@ Three public functions:
    propagate up.
 
 3. ``normalize(text, all_bases, variant_map=None)`` -> str — strip comments
-   and whitespace, collapse uniquified module-name suffixes. When
+   and whitespace outside string literals, collapse uniquified module-name suffixes. When
    ``variant_map`` is None (old path): all variants of a base collapse to
    ``<base>__U`` (blind collapse, including bare base name). When
    ``variant_map`` is supplied (new two-phase path): each variant token is
@@ -95,50 +95,92 @@ _BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.S)
 _WS_RE = re.compile(r"\s+")
 
 
-# Macros whose `ifdef body is dropped entirely rather than kept. These guard
-# genesispy-only code that the Genesis2 reference has no equivalent for, so
-# comparing it would always fail. Keep this list minimal: everything not named
-# here is still compared, including the `ifdef SIMULATION testbenches.
+# Macros whose `ifdef block is dropped whole, on both sides. GENESISPY_SIM_STOP
+# guards a genesispy-only $finish that the Genesis2 reference has no
+# equivalent for.
 _DROPPED_IFDEF_MACROS = frozenset({"GENESISPY_SIM_STOP"})
 
-_IFDEF_RE = re.compile(r"`ifn?def\s+(\w+)")
+# Guards that genesispy templates emit and Genesis2 templates do not. Each key
+# is a macro tested with `ifdef whose first branch is the Genesis2 code. The
+# value is the set of `else bodies (whitespace-collapsed) the guard may carry,
+# with None for no `else. A matching guard loses its directive lines and its
+# `else body. Any other guard, polarity or `else body stays in the text and is
+# compared.
+_GENESISPY_ONLY_GUARDS: Dict[str, frozenset] = {
+    # Testbench code that Genesis2 emits unguarded.
+    "SIMULATION": frozenset({None}),
+    # VCS-only system tasks. The `else form is the one iverilog and verilator
+    # compile, where Genesis2 has only the VCS form.
+    "VCS": frozenset({None, "void'($value$plusargs(\"seed=%d\", seed));"}),
+}
+
+_IFDEF_RE = re.compile(r"`(ifn?def)\s+(\w+)")
+
+
+class _Frame:
+    def __init__(self, head: str, kind: str, macro: str) -> None:
+        self.head = head
+        self.kind = kind  # "keep", "guard" or "drop"
+        self.macro = macro
+        self.first: List[str] = []
+        self.else_line: str | None = None
+        self.second: List[str] | None = None
+
+    def target(self) -> List[str]:
+        return self.first if self.second is None else self.second
+
+    def emit(self, endif: str | None) -> List[str]:
+        if self.kind == "drop":
+            return []
+        if self.kind == "guard":
+            else_body = None if self.second is None else _WS_RE.sub(
+                " ", "\n".join(self.second)).strip()
+            if else_body in _GENESISPY_ONLY_GUARDS[self.macro]:
+                return self.first
+        lines = [self.head, *self.first]
+        if self.second is not None:
+            lines += [self.else_line or "`else", *self.second]
+        if endif is not None:
+            lines.append(endif)
+        return lines
 
 
 def _strip_ifdef_blocks(text: str) -> str:
-    r"""Drop `ifdef X ... [`else ...] `endif wrappers.
+    r"""Remove the preprocessor blocks that only genesispy emits.
 
-    Strategy: when an `else` is present, keep the *first* branch body and
-    drop the else-branch body. When no `else`, just drop directive lines and
-    keep the body. Handles nested ifdefs. Genesis2 .vp templates have no
-    preprocessor directives, while genesispy .vpy templates wrap testbench
-    code in `ifdef SIMULATION` and add `ifdef VCS / `else / `endif
-    alternate forms — both should normalise to the same Verilog as Perl.
-
-    A macro in ``_DROPPED_IFDEF_MACROS`` is the exception: its body is dropped
-    on both sides.
+    A ``_DROPPED_IFDEF_MACROS`` block goes whole. A guard in
+    ``_GENESISPY_ONLY_GUARDS`` keeps only its first branch when its `else body
+    is one the table lists. Every other directive line and branch is kept.
+    Handles nested blocks.
     """
     out: List[str] = []
-    # stack entries: "keep" if we currently keep lines, "drop" for the branch
-    # `else switched off, "drop_all" for a macro whose whole block goes. On
-    # `else, flip keep <-> drop; "drop_all" is unaffected. On `endif, pop.
-    stack: List[str] = []
+    stack: List[_Frame] = []
     for line in text.splitlines():
         s = line.lstrip()
-        if s.startswith("`ifdef") or s.startswith("`ifndef"):
-            m = _IFDEF_RE.match(s)
-            macro = m.group(1) if m else ""
-            stack.append("drop_all" if macro in _DROPPED_IFDEF_MACROS else "keep")
+        dest = stack[-1].target() if stack else out
+        m = _IFDEF_RE.match(s)
+        if m:
+            directive, macro = m.groups()
+            if macro in _DROPPED_IFDEF_MACROS:
+                kind = "drop"
+            elif directive == "ifdef" and macro in _GENESISPY_ONLY_GUARDS:
+                kind = "guard"
+            else:
+                kind = "keep"
+            stack.append(_Frame(line, kind, macro))
             continue
-        if s.startswith("`else"):
-            if stack and stack[-1] != "drop_all":
-                stack[-1] = "drop" if stack[-1] == "keep" else "keep"
+        if s.startswith("`else") and stack and stack[-1].second is None:
+            stack[-1].else_line = line
+            stack[-1].second = []
             continue
-        if s.startswith("`endif"):
-            if stack:
-                stack.pop()
+        if s.startswith("`endif") and stack:
+            frame = stack.pop()
+            (stack[-1].target() if stack else out).extend(frame.emit(line))
             continue
-        if all(st == "keep" for st in stack):
-            out.append(line)
+        dest.append(line)
+    while stack:
+        frame = stack.pop()
+        (stack[-1].target() if stack else out).extend(frame.emit(None))
     return "\n".join(out)
 
 
@@ -153,11 +195,45 @@ def _variant_pattern(base: str) -> re.Pattern[str]:
     )
 
 
-def _any_token_pattern(base: str) -> re.Pattern[str]:
-    """Return a pattern matching the bare base name OR any suffixed variant."""
-    return re.compile(
-        rf"\b{re.escape(base)}(?:_unq\d+|(?:_[A-Za-z]\w*_[^\s,;.()\[\]{{}}]+)+)?\b"
+_VARIANT_SUFFIX = r"(?:_unq\d+|(?:_[A-Za-z]\w*_[^\s,;.()\[\]{}]+)+)"
+
+
+def _position_patterns(base: str) -> Tuple[re.Pattern[str], re.Pattern[str]]:
+    """Return the module-definition and instantiation patterns for ``base``.
+
+    Group 1 is the bare base name or a suffixed variant. A token elsewhere, a
+    signal named ``<base>_out_q`` for example, is not a variant.
+    """
+    tok = rf"({re.escape(base)}{_VARIANT_SUFFIX}?)\b"
+    return (
+        re.compile(rf"\bmodule\s+{tok}"),
+        re.compile(rf"\b{tok}\s+(?:#\s*\(|[A-Za-z_]\w*\s*(?:\[[^\]]*\]\s*)?\()"),
     )
+
+
+def _variant_tokens(text: str, base: str) -> List[str]:
+    """Return the variant tokens of ``base`` that ``text`` defines or instantiates."""
+    found: Dict[str, None] = {}
+    for pat in _position_patterns(base):
+        for m in pat.finditer(text):
+            found.setdefault(m.group(1))
+    return list(found)
+
+
+def _sub_tokens(text: str, tokens: Iterable[str], repl: str) -> str:
+    for token in sorted(tokens, key=len, reverse=True):
+        text = re.sub(rf"\b{re.escape(token)}\b", repl, text)
+    return text
+
+
+_STRING_OR_WS_RE = re.compile(r'"(?:\\.|[^"\\\n])*"|\s+')
+
+
+def _collapse_ws(text: str) -> str:
+    """Collapse whitespace runs to one space, except inside string literals."""
+    return _STRING_OR_WS_RE.sub(
+        lambda m: m.group(0) if m.group(0).startswith('"') else " ", text
+    ).strip()
 
 
 def build_variant_map(
@@ -206,8 +282,6 @@ def build_variant_map(
         stripped_texts.append(s)
 
     for base in bases:
-        # Pattern for any reference: bare name or suffixed.
-        any_pat = _any_token_pattern(base)
         # Pattern for module definitions: catches both bare and suffixed names.
         # Note: only matches `module` definitions, not `interface`. SystemVerilog
         # interface variants (e.g., cfg_ifc) never rank and always collapse to
@@ -218,12 +292,10 @@ def build_variant_map(
             rf"(?:_unq\d+|(?:_[A-Za-z]\w*_[^\s,;.()\[\]{{}}]+)+)?)\b"
         )
         for raw_text, stripped in zip(all_texts, stripped_texts, strict=True):
-            # Collect all tokens referenced in this text (bare or suffixed),
-            # scanning comment-free text only.
-            for m in any_pat.finditer(stripped):
-                token = m.group(0)
-                if token not in variant_body[base]:
-                    variant_body[base][token] = None
+            # Collect the tokens this text defines or instantiates, scanning
+            # comment-free text only.
+            for token in _variant_tokens(stripped, base):
+                variant_body[base].setdefault(token, None)
             # If this text defines a module for this base, record it.
             # Module definitions are always in non-comment code.
             dm = mod_def_re.search(stripped)
@@ -284,10 +356,12 @@ def normalize(
 ) -> str:
     r"""Return a canonical form of ``text`` suitable for equality comparison.
 
-    Steps: strip preprocessor `ifdef blocks (per ``_strip_ifdef_blocks``),
-    strip block + line comments, replace any uniquified token of the form
-    ``<base>_unq\d+`` (genesispy numeric style) or ``<base>_<KEY>_<VAL>...``
-    (Perl param style), or bare ``<base>`` (Perl single-variant output).
+    Steps: remove the genesispy-only preprocessor blocks (per
+    ``_strip_ifdef_blocks``), strip block + line comments, replace any
+    uniquified token of the form ``<base>_unq\d+`` (genesispy numeric style)
+    or ``<base>_<KEY>_<VAL>...`` (Perl param style), or bare ``<base>`` (Perl
+    single-variant output), and collapse whitespace outside string literals.
+    A token is a variant only where a module defines or instantiates it.
 
     When ``variant_map`` is None (old path): all tokens (bare or suffixed)
     collapse to ``<base>__U``.
@@ -310,8 +384,7 @@ def normalize(
     if variant_map is None:
         # Old blind-collapse path: bare name and all variants -> <base>__U.
         for base in bases:
-            pat = _any_token_pattern(base)
-            text = pat.sub(f"{base}__U", text)
+            text = _sub_tokens(text, _variant_tokens(text, base), f"{base}__U")
     else:
         # New content-ranked path: apply map entries as exact-token substitutions.
         # Sort by token length descending to avoid partial matches.
@@ -320,8 +393,6 @@ def normalize(
             text = re.sub(rf"\b{re.escape(token)}\b", canonical, text)
         # Fallback: any remaining unmatched tokens (bare or suffixed) -> <base>__U?
         for base in bases:
-            pat = _any_token_pattern(base)
-            text = pat.sub(f"{base}__U?", text)
+            text = _sub_tokens(text, _variant_tokens(text, base), f"{base}__U?")
 
-    text = _WS_RE.sub(" ", text).strip()
-    return text
+    return _collapse_ws(text)

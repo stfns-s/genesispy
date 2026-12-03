@@ -66,19 +66,40 @@ def clear_line_maps() -> None:
 # token is a JSON-encoded string (json.dumps) so embedded quotes /
 # backslashes round-trip via json.loads.
 _LINE_DIRECTIVE = re.compile(r'\s*#\s*line\s+(\d+)\s+(".*")\s*')
+# Written by the class factories after the template body: later lines map to the last body line.
+LINE_MAP_END = "# end of template body"
 
 
-def build_line_map(generated_source: str) -> Dict[int, Tuple[str, int]]:
+def build_line_map(
+    generated_source: str, tail: bool = True
+) -> Dict[int, Tuple[str, int]]:
     """Walk ``generated_source`` and harvest a {gen_lineno -> (vpy, vpy_lineno)} map.
 
     The parser sprinkles ``# line N "file.vpy"`` directives before each
-    translated statement.  Each such directive applies to the *following*
-    code lines (until the next directive)."""
+    translated statement.  The code line after a directive maps to line N,
+    and each further one up to the next directive to the next source line:
+    a statement spanning several source lines gets one directive. With ``tail``
+    (the source carries ``CLASS_BODY_TAIL``), after the last :data:`LINE_MAP_END`
+    line every code line maps to the last mapped line. Any other line of that
+    text is a template comment and maps as code."""
     mapping: Dict[int, Tuple[str, int]] = {}
     cur_file: str | None = None
     cur_line: int | None = None
-    for idx, line in enumerate(generated_source.splitlines(), start=1):
-        m = _LINE_DIRECTIVE.fullmatch(line)
+    ended = False
+    lines = generated_source.splitlines()
+    end_idx = None
+    if tail:
+        end_idx = max(
+            (i for i, ln in enumerate(lines, start=1) if ln.strip() == LINE_MAP_END),
+            default=None,
+        )
+    for idx, line in enumerate(lines, start=1):
+        if idx == end_idx:
+            ended = True
+            if cur_line is not None:
+                cur_line -= 1
+            continue
+        m = None if ended else _LINE_DIRECTIVE.fullmatch(line)
         if m:
             cur_line = int(m.group(1))
             try:
@@ -88,6 +109,8 @@ def build_line_map(generated_source: str) -> Dict[int, Tuple[str, int]]:
             continue
         if cur_file is not None and cur_line is not None:
             mapping[idx] = (cur_file, cur_line)
+            if not ended:
+                cur_line += 1
     return mapping
 
 

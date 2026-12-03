@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sys
 from pathlib import Path
 
@@ -123,9 +124,7 @@ def test_cfg_path_resolves_a_bare_cfg_name(tmp_path: Path, monkeypatch) -> None:
     (tmp_path / "cfgs" / "w.cfg").write_text("configure('top.a.N', 6)\n")
     _run(tmp_path, [*_design(tmp_path), "--out-dir", "out", "--cfg-path", "cfgs",
                     "--cfg", "w.cfg"], monkeypatch)
-    # The parent kwarg N=4 outranks the .cfg for a and b; the cfg value is
-    # still consumed (no unused-override warning) by the lookup. Check the
-    # file was found at all: a missing cfg is a ConfigError.
+    # Check the file was found at all: a missing cfg is a ConfigError.
     assert (tmp_path / "out" / "top.v").exists()
 
 
@@ -169,14 +168,21 @@ def test_params_global_applies_a_bare_parameter(tmp_path: Path, monkeypatch) -> 
 def test_path_flag_lists_touched_directories(tmp_path: Path, monkeypatch) -> None:
     _run(tmp_path, [*_design(tmp_path), "--out-dir", "out", "--path", "dirs.txt"], monkeypatch)
     lines = (tmp_path / "dirs.txt").read_text().splitlines()
-    assert "src" in lines, lines
+    assert os.path.join(os.getcwd(), "src") in lines, lines
 
 
 def test_use_tmp_and_keep_tmp(tmp_path: Path, monkeypatch) -> None:
-    m = _run(tmp_path, [*_design(tmp_path), "--out-dir", "out", "--keep-tmp"], monkeypatch)
-    assert not (tmp_path / "genesis_raw").exists()
-    assert m.raw_dir.startswith(tempfile_root()) and os.path.isdir(m.raw_dir)
-    assert "top.py" in _files(Path(m.raw_dir))
+    argv = [*_design(tmp_path), "--out-dir", "out", "--keep-tmp"]
+    monkeypatch.chdir(tmp_path)
+    m = Manager(parse_args(argv))
+    try:
+        assert m.execute() == 0
+        assert not (tmp_path / "genesis_raw").exists()
+        assert m.raw_dir.startswith(tempfile_root()) and os.path.isdir(m.raw_dir)
+        assert "top.py" in _files(Path(m.raw_dir))
+    finally:
+        # --keep-tmp skips the exit-time removal, so the scratch outlives the test.
+        shutil.rmtree(Path(m.raw_dir).parent, ignore_errors=True)
 
 
 def tempfile_root() -> str:

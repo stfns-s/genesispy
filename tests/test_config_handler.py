@@ -223,7 +223,7 @@ def test_read_json_rejects_parameter_without_value_key(tmp_path):
 
     json_path = tmp_path / "c.json"
     json_path.write_text(
-        '{"HierarchyTop": {"Parameters": [{"Name": "X"}]}}'
+        '{"HierarchyTop": {"InstanceName": "top", "Parameters": [{"Name": "X"}]}}'
     )
     ch = ConfigHandler(_make_manager())
     with pytest.raises(ConfigError, match="exactly one of"):

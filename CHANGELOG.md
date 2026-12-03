@@ -2,6 +2,54 @@
 
 Notable changes to genesispy. Versions follow `pyproject.toml`.
 
+## 0.6.6
+
+New template calls:
+
+- `find_file(name)`: returns the absolute path of a file on the search path (`--src-path`,
+  `--inc-path`, then `.`).
+- `copy_side_file(name, *, listed=True, edit=None)`: copies a file from the search path into the
+  output directory as a side file and adds it to `.depend`.
+- `write_side_file(name, text, *, listed=True)`: writes a file next to the instance's own output,
+  listed before it and written only when its content changes.
+- `add_depend(path)`: adds a `.depend` prerequisite.
+- `register_extension(in_ext, out_ext, *, listed=True, comment=None)` and the option
+  `--extension EXT_IN=EXT_OUT[:nolist][:comment=PREFIX]`: register a template type. The banner and
+  footer of its outputs use its comment prefix.
+- `child.get_output_text()` and `self.get_emitted_text(*, clone='source')`: the text of a generated
+  child, and the text an instance has emitted so far.
+- `pad_low(..., signed=False)` in `genesispy.lib.verilog`.
+- gvpy writes the side files of a successful run to the current directory.
+
+New in the Python API:
+
+- `genesispy.expand(path, name=None, **settings)`: runs one template in-process and returns the
+  text of its top module. User guide section 16.
+- `genesispy.add_parameter_arguments(parser, *, paths=None)` and
+  `genesispy.parameter_kwargs(options)`: the command's parameter options for an `argparse` parser.
+- `RunConfig` setting `parameter_values`: native parameter values at command-line priority.
+- `Manager.elaborate()`: elaboration without writing output.
+
+Incompatible:
+
+- `cli.parse_args()` returns a `RunConfig`, and `GenesisPyError.reported` is removed.
+- The signed concat form of `sext` is a signed expression, `signed'(...)` in a `.sv` output and
+  `$signed(...)` otherwise.
+- In j2 templates a close such as `{% endfor %}` ends the innermost open block of its kind. Some
+  templates that parsed before are now errors.
+
+Fixes:
+
+- `--clean`, `--stdout` and `genesispy_clean.sh` remove only the files the run names. They deleted
+  a whole working, source or search-path directory, templates included.
+- A path-addressed `.cfg`, JSON or `--parameter` value on a sub-instance keeps the priority of its
+  source, as on the top.
+- A generated module loads from its source text, never from a stale bytecode file.
+- The banner, the footer and module names hold no memory address, so the output is the same on
+  every run.
+- A `unique_inst` keyword that holds a Python object takes no dedup hit. It reused the first
+  module.
+
 ## 0.6.5
 
 - `verilog.limit` splits signed binary text into sign bit, body and symm last bit with `_`,

@@ -1,5 +1,7 @@
 # Test tables for dsp, included by the Makefile: one test-<name> target per entry in FUNCS
 # and MODS, driven by the SWEEP_ / NEG_ / XFAIL_ table keyed by that name, all three optional.
+# Each SWEEP_ entry also gets its own rule, test-<name>.<k>, k its position in the table from
+# 0, so inserting an entry renumbers the ones after it.
 
 MODS  ?= intg iir spec_mux
 

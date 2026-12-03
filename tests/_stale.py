@@ -14,8 +14,9 @@ from typing import Iterable, List
 STALE_NAMES = frozenset({
     # genesispy outputs
     "genesis_synth", "genesis_verif", "genesis_raw", "genesis_work", "genesis_synth.j2",
+    "genesis_raw.j2",
     "genesis_vlog.vf", "genesis_vlog.j2.vf", "genesis_vlog.synth.vf", "genesis_vlog.verif.vf",
-    "genesispy_clean.sh", "genesispy.log",
+    "genesispy_clean.sh", "genesispy.log", "genesispy.j2.log",
     # Genesis2 (Perl) outputs
     "depend.list", "genesis.log", "genesis_clean.cmd",
     "wallace.xml", "small_wallace.xml", "tiny_wallace.xml",

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
 from typing import Any, Optional
 
 
@@ -44,13 +45,44 @@ def read_json(path: str) -> dict:
 def write_json(tree: dict, path: str) -> None:
     """Serialise ``tree`` (JSON-native shape) to ``path``.
 
-    Errors if the input contains ``_text`` keys or non-JSON-serialisable
-    values.
+    Raises ValueError on ``_text`` keys or a cycle and TypeError on a value
+    JSON cannot hold, naming the instance path and parameter when the cycle
+    or value sits in a ``HierarchyTop`` parameter item. ``path`` is opened
+    only after the whole tree has serialised, so a failed call leaves it
+    untouched.
     """
-    _check_no_text(tree)
-    with open(path, "w", encoding="utf-8") as fh:
-        json.dump(tree, fh, indent=2, sort_keys=False)
-        fh.write("\n")
+    try:
+        _check_no_text(tree)
+        text = json.dumps(tree, indent=2, sort_keys=False)
+    except (TypeError, ValueError) as exc:
+        where = _locate_bad_param(tree.get("HierarchyTop"), ())
+        if where is None:
+            raise
+        inst, name = where
+        raise type(exc)(f"instance {inst!r}, parameter {name!r}: {exc}") from exc
+    Path(path).write_text(text + "\n", encoding="utf-8")
+
+
+def _locate_bad_param(node: Any, path: tuple[str, ...]) -> Optional[tuple[str, str]]:
+    """``(dotted instance path, parameter name)`` of the first parameter item
+    under ``node`` that JSON cannot hold, or None."""
+    if not isinstance(node, dict):
+        return None
+    path = (*path, str(node.get("InstanceName", "")))
+    for bucket in ("Parameters", "ImmutableParameters"):
+        items = node.get(bucket)
+        for item in items if isinstance(items, list) else ():
+            try:
+                json.dumps(item)
+            except (TypeError, ValueError):
+                name = item.get("Name") if isinstance(item, dict) else None
+                return ".".join(path), str(name)
+    subs = node.get("SubInstances")
+    for sub in subs if isinstance(subs, list) else ():
+        found = _locate_bad_param(sub, path)
+        if found is not None:
+            return found
+    return None
 
 
 def _check_no_text(value: Any, _seen: Optional[set] = None) -> None:

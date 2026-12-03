@@ -112,8 +112,11 @@ $$(call restamp,$$(TOPDIR_$(1))/$(1).flags,$$(GEN_CMD_$(1)),$$(TOPDIR_$(1))/$(1)
 $$(TOPDIR_$(1))/$(1).flags: ;
 
 # genesispy leaves an output file alone when its content is unchanged, and
-# the .vf content never varies, so touch it to mark the build done.
-$$(TOPDIR_$(1))/$(1).vf: $$(SRCDIR)/$(1).vpy $$(TOPDIR_$(1))/$(1).flags
+# the .vf content never varies, so touch it to mark the build done. The
+# templates import $(LIBDIR) with a plain Python import, which the generated
+# depfile does not list, so every library module is a prerequisite.
+$$(TOPDIR_$(1))/$(1).vf: $$(SRCDIR)/$(1).vpy $$(TOPDIR_$(1))/$(1).flags \
+    $$(wildcard $$(LIBDIR)/*.py)
 	$$(GEN_CMD_$(1))
 	@touch $$@
 
@@ -134,10 +137,11 @@ $(foreach t,$(TOPS),$(eval $(call top_rules,$(t))))
 
 vlint: $(addprefix vlint-,$(TOPS))
 
-# A top's raw/ sits two levels down and a testbench's three, since run-tb.sh adds a
-# directory per simulator, so find the directories rather than glob a fixed depth.
+# The tops' modules only. A testbench tree under $(BUILDDIR) belongs to run-tb.sh, which
+# removes and rewrites it, so under make -j lint a file listed here could vanish before
+# py_compile opens it.
 pylint: gen
-	$(PYTHON) -m py_compile $$(find $(BUILDDIR) -path '*/raw/*.py')
+	$(PYTHON) -m py_compile $(foreach t,$(TOPS),$(call topdir,$(t))/raw/*.py)
 
 # vlint-tb is part of the gate, not a report run by hand: it is the only place the 17
 # functions get verilator-linted, since the default TB_SIMS is iverilog and never
@@ -204,38 +208,61 @@ include $(VERIFDIR)/sweeps.mk
 # simulator, so it runs under 'gen'. Only rc 3 counts as the rejection: any other nonzero
 # status means the run died for some unrelated reason and the check never happened.
 #
-# The loops also count what they ran and compare it against the tables, so a target that
+# Each SWEEP_ entry is a rule of its own, test-<name>.<k> with k its position in the
+# table from 0, so make -j runs the configurations of one name in parallel rather than
+# letting the slowest name's sweep set the wall time. test-<name> depends on them and
+# runs the NEG_ entries, which take no simulator and little time.
+#
+# test-<name> also counts what ran and compares it against the tables, so a target that
 # silently walks a shorter list than the one in sweeps.mk turns red instead of reporting
 # a clean sweep over fewer configurations.
-define func_test_rules
-.PHONY: test-$(1)
-test-$(1):
-	@fail=0; runs=0; \
-	for cfg in $$(SWEEP_$(1)); do \
-	    for sim in $$(TB_SIMS); do \
-	        runs=$$$$((runs + 1)); \
-	        if $$(VERIFDIR)/run-tb.sh $(1) $$$$cfg $$$$sim; then \
-	            case " $$(XFAIL_$(1)) " in \
-	            *" $$$$cfg "*) \
-	                echo "XPASS $(1) $$$$cfg $$$$sim -- expected a mismatch; update XFAIL_$(1)"; \
-	                fail=1 ;; \
-	            esac; \
-	        else \
-	            rc=$$$$?; \
-	            case " $$(XFAIL_$(1)) " in \
-	            *" $$$$cfg "*) \
-	                if [ $$$$rc -eq 1 ]; then \
-	                    echo "XFAIL $(1) $$$$cfg $$$$sim -- known, see XFAIL_$(1)"; \
-	                else \
-	                    echo "ERROR $(1) $$$$cfg $$$$sim -- never ran (rc=$$$$rc);" \
-	                         "XFAIL covers mismatches only"; \
-	                    fail=1; \
-	                fi ;; \
-	            *) fail=1 ;; \
-	            esac; \
-	        fi; \
-	    done; \
+
+# $(call positions,LIST): 0 1 ... one less than the number of words in LIST.
+positions = $(strip $(call _positions,$(1),))
+_positions = $(if $(word $(words $(2) x),$(1)),$(call _positions,$(1),$(2) $(words $(2))),$(2))
+
+# $(call cfg_rules,PREFIX,LIST): one rule name PREFIX.<k> per word of LIST.
+cfg_rules = $(addprefix $(1).,$(call positions,$(2)))
+
+# $(call each_cfg,TEMPLATE,NAME,LIST) evaluates TEMPLATE with NAME, k and the k-th word.
+each_cfg = $(foreach p,$(join $(addsuffix @,$(call positions,$(3))),$(3)),\
+    $(eval $(call $(1),$(2),$(firstword $(subst @, ,$(p))),$(lastword $(subst @, ,$(p))))))
+
+# $(call test_cfg_rule,NAME,K,CFG)
+define test_cfg_rule
+.PHONY: test-$(1).$(2)
+test-$(1).$(2):
+	@fail=0; \
+	for sim in $$(TB_SIMS); do \
+	    if $$(VERIFDIR)/run-tb.sh $(1) $(3) $$$$sim; then \
+	        case " $$(XFAIL_$(1)) " in \
+	        *" $(3) "*) \
+	            echo "XPASS $(1) $(3) $$$$sim -- expected a mismatch; update XFAIL_$(1)"; \
+	            fail=1 ;; \
+	        esac; \
+	    else \
+	        rc=$$$$?; \
+	        case " $$(XFAIL_$(1)) " in \
+	        *" $(3) "*) \
+	            if [ $$$$rc -eq 1 ]; then \
+	                echo "XFAIL $(1) $(3) $$$$sim -- known, see XFAIL_$(1)"; \
+	            else \
+	                echo "ERROR $(1) $(3) $$$$sim -- never ran (rc=$$$$rc);" \
+	                     "XFAIL covers mismatches only"; \
+	                fail=1; \
+	            fi ;; \
+	        *) fail=1 ;; \
+	        esac; \
+	    fi; \
 	done; \
+	exit $$$$fail
+endef
+
+define func_test_rules
+TEST_CFG_RULES_$(1) := $$(call cfg_rules,test-$(1),$$(SWEEP_$(1)))
+.PHONY: test-$(1)
+test-$(1): $$(TEST_CFG_RULES_$(1))
+	@fail=0; runs=$$$$(( $$(words $$(TEST_CFG_RULES_$(1))) * $$(words $$(TB_SIMS)) )); \
 	for cfg in $$(NEG_$(1)); do \
 	    runs=$$$$((runs + 1)); \
 	    if $$(VERIFDIR)/run-tb.sh $(1) $$$$cfg gen >/dev/null 2>&1; then \
@@ -263,8 +290,8 @@ test-$(1):
 	exit $$$$fail
 endef
 
-$(foreach f,$(FUNCS),$(eval $(call func_test_rules,$(f))))
-$(foreach m,$(MODS),$(eval $(call func_test_rules,$(m))))
+$(foreach n,$(FUNCS) $(MODS),$(call each_cfg,test_cfg_rule,$(n),$(SWEEP_$(n))))
+$(foreach n,$(FUNCS) $(MODS),$(eval $(call func_test_rules,$(n))))
 
 # vlint covers the two tops standalone; the 17 functions are include()d and never
 # elaborated on their own, so the only place they get linted is inside a testbench. This
@@ -286,21 +313,29 @@ $(foreach m,$(MODS),$(eval $(call func_test_rules,$(m))))
 # an index range negative. Recorded rather than silently dropped; lift an entry when its
 # warnings are fixed.
 VLINT_TB_SKIP ?= f_logmult f_slogmult
-define func_vlint_rules
-.PHONY: vlint-tb-$(1)
-vlint-tb-$(1):
-	@fail=0; \
-	$$(foreach cfg,$$(or $$(SWEEP_$(1)),default), \
-	    if $$(VERIFDIR)/run-tb.sh $(1) $$(cfg) gen >/dev/null 2>&1; then \
-	        verilator --lint-only -Wall --top-module tb_$(1) \
-	            -f $$(BUILDDIR)/tb_$(1)/$$(call tag_of,$$(cfg))/gen/tb.vf || \
-	            { echo "LINT-FAIL $(1) $$(cfg)"; fail=1; }; \
-	    else \
-	        echo "GEN-FAIL $(1) $$(cfg)"; fail=1; \
-	    fi;) \
-	exit $$$$fail
+
+# One rule per configuration, vlint-tb-<name>.<k>, numbered as the test rules are.
+vlint_cfgs = $(or $(SWEEP_$(1)),default)
+
+# $(call vlint_cfg_rule,NAME,K,CFG)
+define vlint_cfg_rule
+.PHONY: vlint-tb-$(1).$(2)
+vlint-tb-$(1).$(2):
+	@if $$(VERIFDIR)/run-tb.sh $(1) $(3) gen >/dev/null 2>&1; then \
+	    verilator --lint-only -Wall --top-module tb_$(1) \
+	        -f $$(BUILDDIR)/tb_$(1)/$$(call tag_of,$(3))/gen/tb.vf || \
+	        { echo "LINT-FAIL $(1) $(3)"; exit 1; }; \
+	else \
+	    echo "GEN-FAIL $(1) $(3)"; exit 1; \
+	fi
 endef
 
+define func_vlint_rules
+.PHONY: vlint-tb-$(1)
+vlint-tb-$(1): $$(call cfg_rules,vlint-tb-$(1),$$(call vlint_cfgs,$(1)))
+endef
+
+$(foreach f,$(FUNCS),$(call each_cfg,vlint_cfg_rule,$(f),$(call vlint_cfgs,$(f))))
 $(foreach f,$(FUNCS),$(eval $(call func_vlint_rules,$(f))))
 
 .PHONY: vlint-tb
@@ -379,15 +414,17 @@ help:
 	@echo "  spec_mux - elaborate just spec_mux"
 	@echo "  vlint    - lint every top (VERILINT=slang|verilator; default verilator)"
 	@echo "  vlint-<top> - lint one top"
-	@echo "  pylint   - py_compile the generated Python modules"
+	@echo "  pylint   - py_compile the tops' generated Python modules"
 	@echo "  lint     - pylint + vlint + vlint-tb"
-	@echo "  sim      - run SIM_TOP once under SIMULATOR; the checked run is test-<name>"
+	@echo "  sim      - run SIM_TOP once under SIMULATOR (the checked run is test-<name>)"
 	@echo "             make sim DUMP=1 writes dump.vcd (worth it for a module)"
-	@echo "  pytest   - the Q format library in $(LIBDIR)/tests; no simulator"
+	@echo "  pytest   - test the Q format library in $(LIBDIR)/tests without a simulator"
 	@echo "  test     - pytest, plus every function in functions/ and module in modules/ under $(TB_SIMS) (use -j)"
+	@echo "             a failure stops further configurations, and make -k -j8 test runs them all"
 	@echo "  test-extra - re-run the whole suite under verilator (two-state, the slower build)"
 	@echo "  test-smoke - every function and module in its default configuration under $(SMOKE_SIMS)"
 	@echo "  test-<f> - unit-test one function or module, e.g. test-f_round, test-intg"
+	@echo "  test-<f>.<k> - one configuration, k its position in SWEEP_<f> from 0"
 	@echo "  plot     - make plot FUNC=f_shright [CFG=IW=8:CW=4] [OUT=x.png]"
 	@echo "  cleangen - remove $(BUILDDIR): elaboration output, test results and logs"
 	@echo "  cleansim - remove simulator intermediates"

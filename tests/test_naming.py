@@ -13,6 +13,7 @@ from genesispy.manager import Manager
 from genesispy.reporting import ParameterError
 from genesispy.tools import vp2vpy_map as M
 from genesispy.unique_module import UniqueModule
+from tests._api import BLK
 from tests._stubs import StubManager
 
 
@@ -42,6 +43,55 @@ def test_keyword_stem_is_rejected(tmp_path: Path, capsys) -> None:
     rc = _run(tmp_path, ["--input", "if.vpy", "--top", "if"])
     assert rc != 0
     assert "keyword" in capsys.readouterr().err
+
+
+def test_non_identifier_stem_is_the_top(tmp_path: Path) -> None:
+    (tmp_path / "my-blk.vpy").write_text(BLK)
+    rc = _run(tmp_path, ["--input", "my-blk.vpy", "--top", "my_blk", "--log", "/dev/null"])
+    assert rc == 0
+    assert "module my_blk" in (tmp_path / "genesis_verif" / "my_blk.v").read_text()
+
+
+def test_raw_stem_as_top_names_the_legal_spelling(tmp_path: Path, capsys) -> None:
+    (tmp_path / "my-blk.vpy").write_text(BLK)
+    rc = _run(tmp_path, ["--input", "my-blk.vpy", "--top", "my-blk", "--log", "/dev/null"])
+    assert rc != 0
+    assert "'my_blk'" in capsys.readouterr().err
+
+
+def test_child_with_non_identifier_stem(tmp_path: Path) -> None:
+    (tmp_path / "kid-x.vpy").write_text(BLK)
+    (tmp_path / "top.vpy").write_text(
+        "//; k = unique_inst('kid_x', 'u_k')\nmodule `mname` ();\n`k.mname` u_k ();\nendmodule\n"
+    )
+    rc = _run(tmp_path, ["-i", "top.vpy", "-i", "kid-x.vpy", "--top", "top", "--log", "/dev/null"])
+    assert rc == 0
+    assert "kid_x_unq1 u_k" in (tmp_path / "genesis_verif" / "top.v").read_text()
+
+
+def test_raw_stem_as_child_names_the_legal_spelling(tmp_path: Path, capsys) -> None:
+    (tmp_path / "kid-x.vpy").write_text(BLK)
+    (tmp_path / "top.vpy").write_text(
+        "//; k = unique_inst('kid-x', 'u_k')\nmodule `mname` ();\nendmodule\n"
+    )
+    rc = _run(tmp_path, ["-i", "top.vpy", "-i", "kid-x.vpy", "--top", "top", "--log", "/dev/null"])
+    assert rc != 0
+    assert "error: Module 'kid-x': the module of kid-x.vpy is named 'kid_x'\n" in (
+        capsys.readouterr().err)
+
+
+def test_raw_stem_of_child_on_search_path_says_to_give_it_as_input(
+    tmp_path: Path, capsys
+) -> None:
+    (tmp_path / "kid-x.vpy").write_text(BLK)
+    (tmp_path / "top.vpy").write_text(
+        "//; k = unique_inst('kid-x', 'u_k')\nmodule `mname` ();\nendmodule\n"
+    )
+    rc = _run(tmp_path, ["-i", "top.vpy", "--top", "top", "--log", "/dev/null"])
+    assert rc != 0
+    want = ("error: Module 'kid-x': the module of kid-x.vpy is named 'kid_x', and kid-x.vpy "
+            "must be given as an input to be used under that name\n")
+    assert want in capsys.readouterr().err
 
 
 # --- F10: parameter names -------------------------------------------------------------

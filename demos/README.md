@@ -76,18 +76,22 @@ both flavours against the same Perl reference.
 
 `generation_examples`, `include_examples`, `pyinclude_examples` and `dsp` have no j2 twin.
 
-`make gen-j2` elaborates the twin tree with `--j2`. It writes to a parallel set of outputs, so the
-two flavours never overwrite each other and `make gen` is unaffected:
+`make gen-j2` elaborates the twin tree with `--j2`. It writes to a parallel set of outputs, the
+generated Python modules included, so `make -j gen gen-j2` builds each flavour from its own sources
+and `make gen` is unaffected:
 
-|              | `make gen`        | `make gen-j2`        |
-|--------------|-------------------|----------------------|
-| Sources      | `genesis_src/`    | `genesis_src.j2/`    |
-| Output dir   | `genesis_synth/`  | `genesis_synth.j2/`  |
-| Product list | `genesis_vlog.vf` | `genesis_vlog.j2.vf` |
+|                   | `make gen`        | `make gen-j2`        |
+|-------------------|-------------------|----------------------|
+| Sources           | `genesis_src/`    | `genesis_src.j2/`    |
+| Output dir        | `genesis_synth/`  | `genesis_synth.j2/`  |
+| Generated modules | `genesis_raw/`    | `genesis_raw.j2/`    |
+| Product list      | `genesis_vlog.vf` | `genesis_vlog.j2.vf` |
+| Log               | `genesispy.log`   | `genesispy.j2.log`   |
 
-Override the defaults with `SRCDIR_J2=`, `OUTPUTDIR_J2=`, `VLOG_VF_J2=`. `make cleangen` removes
-both flavours' outputs. In the `gvpy` demo the pair is `make gen` -> `example.out.v` and
-`make gen-j2` -> `example.j2.out.v`.
+Override the defaults with `SRCDIR_J2=`, `OUTPUTDIR_J2=`, `VLOG_VF_J2=`, `LOG_J2=`. `make cleangen`
+removes both flavours' outputs, and `make clean` both logs. `make pylint` compiles `genesis_raw/`
+and, when a `make gen-j2` run has left it, `genesis_raw.j2/`. In the `gvpy` demo the pair is
+`make gen` -> `example.out.v` and `make gen-j2` -> `example.j2.out.v`.
 
 ## Demos
 
@@ -222,9 +226,9 @@ configurations. The templates emit SystemVerilog, so both generator call sites p
 -- the only demo that covers that path.
 
 The `Makefile` is its own -- `genesispy.mk` is not included, there is no `genesis_src/` and no j2 twin. Its targets are
-`gen`, `pylint`, `vlint`, `lint`, `sim`, `pytest`, `test`, `test-extra`, `test-smoke`, `plot` and `clean`; everything
-generated lands in `build/<top>/default/`. `make test` needs `iverilog` and `make plot` needs matplotlib, neither of
-which the other demos use.
+`gen`, `pylint`, `vlint`, `vlint-tb`, `lint`, `sim`, `pytest`, `test`, `test-extra`, `test-smoke`,
+`plot` and `clean`. Everything generated lands in `build/<top>/default/`. `make test` needs
+`iverilog` and `make plot` needs matplotlib, neither of which the other demos use.
 
 `genesispy/tests/test_demo_dsp.py` covers `gen`, `pylint`, `pytest`, `vlint` and `clean`, and CI runs the same
 three of those it runs for the other demos. `make test` stays out of both: it sweeps every configuration in

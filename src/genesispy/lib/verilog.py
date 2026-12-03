@@ -7,16 +7,53 @@ the bare name `verilog`, or by importing `genesispy.lib.verilog`.
 
 from __future__ import annotations
 
+import numbers
 from collections.abc import Iterable, Sequence
+from decimal import Decimal
 
-from genesispy import cache, reporting
+from genesispy import cache, reporting, user_config
+from genesispy.run_config import WIDEN_FORMS
 
 
 class VerilogError(ValueError):
     """A value that cannot be written in the requested Verilog form."""
 
 
-def lit(value: int, width: int, signed: bool = True, fmt: str | None = None) -> str:
+_ASSOCIATIVE_OPS = ("+", "*", "&", "|", "^", "^~", "~^", "&&", "||")
+
+
+def _is_number(value: object) -> bool:
+    return isinstance(value, (numbers.Real, Decimal))
+
+
+def _is_bool(value: object) -> bool:
+    # numpy's bool is not a numbers.Integral; matched by name so numpy need not be imported.
+    t = type(value)
+    return isinstance(value, bool) or (
+        t.__module__ == "numpy" and t.__name__ in ("bool", "bool_")
+    )
+
+
+def _integer(value: object, who: str, what: str, allow_bool: bool) -> int:
+    """`value` as an int: any real number with an integral value, a bool only if `allow_bool`."""
+    if _is_bool(value):
+        if allow_bool:
+            return int(value)
+        raise VerilogError(f"{who}: {what} ({value!r}) must be an integer, not a bool")
+    if isinstance(value, numbers.Integral):
+        return int(value)
+    if _is_number(value):
+        try:
+            n = int(value)  # type: ignore[call-overload]
+        except (OverflowError, ValueError):
+            pass
+        else:
+            if n == value:
+                return n
+    raise VerilogError(f"{who}: {what} ({value!r}) must be an integer")
+
+
+def lit(value: object, width: object, signed: bool = True, fmt: str | None = None) -> str:
     """A sized Verilog literal: decimal by default, binary or hex on request.
 
     Verilog has no sign inside a sized literal, so in decimal a negative value is emitted
@@ -29,11 +66,15 @@ def lit(value: int, width: int, signed: bool = True, fmt: str | None = None) -> 
     the caller owns that.
 
     fmt is None or "dec" for decimal, "bin" or "hex" for the two's-complement digits, which need
-    no negation and so are exact in any context width. Raises if the value does not fit the width,
-    or for another format.
+    no negation and so are exact in any context width. value is any real number with an integral
+    value, a bool included (0 or 1), and is written as that integer. width is the same without
+    bool. Raises for a fractional, non-finite or non-numeric value or width, if the value does not
+    fit the width, or for another format.
     """
     if fmt not in (None, "dec", "bin", "hex"):
         raise VerilogError(f"lit: fmt ({fmt!r}) must be None, 'dec', 'bin' or 'hex'")
+    value = _integer(value, "lit", "value", allow_bool=True)
+    width = _integer(width, "lit", "width", allow_bool=False)
     if width < 1:
         raise VerilogError(f"lit: width must be at least one bit, got {width}")
     lo = -(1 << (width - 1)) if signed else 0
@@ -88,7 +129,7 @@ def limit(
     return f"{prefix}'sb" + "_".join(p for p in parts if p)
 
 
-_FORMS = ("concat", "cast")
+_FORMS = WIDEN_FORMS
 
 
 def _form(form: str | None, who: str) -> str:
@@ -116,6 +157,14 @@ def get_widen_form() -> str:
     return cache.WIDEN_FORM
 
 
+def _signed(expr: str) -> str:
+    """`expr` as a signed expression: signed'(...) when the module under elaboration writes a
+    .sv file, $signed(...) otherwise and outside an elaboration."""
+    module = user_config._active_module
+    suffix = getattr(type(module), "_OUTPUT_SUFFIX", "") if module is not None else ""
+    return f"signed'({expr})" if suffix.lower() == ".sv" else f"$signed({expr})"
+
+
 def sext(
     term: str,
     from_w: int,
@@ -130,6 +179,8 @@ def sext(
     separate argument because a net declared with the binary point in its range,
     [int_bits-1:-frac], has its sign bit at int_bits-1 rather than at width-1.
     The cast form is SystemVerilog and ignores msb. form=None takes get_widen_form().
+    A concatenation is unsigned, so the signed concat form is wrapped as a signed expression:
+    signed'(...) when the module under elaboration writes a .sv file, $signed(...) otherwise.
     """
     form = _form(form, "sext")
     if to_w <= from_w:
@@ -138,16 +189,21 @@ def sext(
         raise VerilogError(f"sext: from_w must be at least one bit, got {from_w}")
     if form == "cast":
         return f"{to_w}'({'signed' if signed else 'unsigned'}'({term}))"
-    fill = f"{term}[{from_w - 1 if msb is None else msb}]" if signed else "1'b0"
-    return f"{{ {{ {to_w - from_w} {{{fill}}} }}, {term} }}"
+    if not signed:
+        return f"{{ {{ {to_w - from_w} {{1'b0}} }}, {term} }}"
+    fill = f"{term}[{from_w - 1 if msb is None else msb}]"
+    return _signed(f"{{ {{ {to_w - from_w} {{{fill}}} }}, {term} }}")
 
 
-def pad_low(term: str, n: int, from_w: int | None = None, form: str | None = None) -> str:
+def pad_low(
+    term: str, n: int, from_w: int | None = None, form: str | None = None, signed: bool = False
+) -> str:
     """Append n zero bits below a term's lsb, moving its binary point down.
 
     The cast form is SystemVerilog and needs from_w, the term's width. The left operand of <<
     takes its width from the context (IEEE 1800-2017 11.6.1), so the cast form is right only for
-    a destination of exactly from_w + n bits. form=None takes get_widen_form().
+    a destination of exactly from_w + n bits. form=None takes get_widen_form(). signed marks a
+    signed term: the concat form is then wrapped as sext wraps it. The cast form ignores signed.
     """
     form = _form(form, "pad_low")
     if n < 0:
@@ -155,7 +211,8 @@ def pad_low(term: str, n: int, from_w: int | None = None, form: str | None = Non
     if n == 0:
         return term
     if form == "concat":
-        return f"{{ {term}, {{ {n} {{1'b0}} }} }}"
+        text = f"{{ {term}, {{ {n} {{1'b0}} }} }}"
+        return _signed(text) if signed else text
     if from_w is None or from_w < 1:
         raise VerilogError(f"pad_low: the cast form needs from_w of at least 1, got {from_w}")
     return f"({from_w + n}'({term}) << {n})"
@@ -168,7 +225,10 @@ def _range(what: object, signed: bool | None) -> tuple[int, int, bool | None]:
         if signed is None:
             signed = what.signed  # type: ignore[attr-defined]
         return hi, lo, signed
-    width = int(what)  # type: ignore[call-overload]
+    if _is_number(what) or _is_bool(what):
+        width = _integer(what, "decl", "width", allow_bool=False)
+    else:
+        width = int(what)  # type: ignore[call-overload]
     if width < 1:
         raise VerilogError(f"decl: width must be at least one bit, got {width}")
     return width - 1, 0, signed
@@ -184,7 +244,8 @@ def decl(
     a port says "input". Callers keep their own prefix.
 
     `what` is a width in bits, or any object exposing int_bits/frac/signed -- a
-    fixed-point format -- whose range carries the binary point. With pad set, the unsigned
+    fixed-point format -- whose range carries the binary point. A width given as a number
+    must have an integral value and must not be a bool. With pad set, the unsigned
     form is blanked to the width of "signed" so the ranges line up in a column of
     declarations. `col` holds the other members of that column; both bounds are
     right-justified to the widest among them and `what`, so with pad set every
@@ -261,10 +322,16 @@ def parenthesize(terms: list[str], op: str = " + ", leaf: int = 2) -> str:
     a ripple chain. Bisecting the term list until a group holds `leaf` terms or
     fewer gives it a balanced tree instead.
 
-    This cannot change the value. Every term is already at the width of the net
-    being assigned, and two's complement addition is associative modulo that
-    width, so the grouping is a hint about structure and nothing more.
+    This cannot change the value, because `op`, stripped, must be one of
+    + * & | ^ ^~ ~^ && ||, and each is associative: + and * modulo the width of the net
+    being assigned, at which every term already is, the bitwise operators bit by bit,
+    and && and || on truth values. The grouping is a hint about structure and nothing
+    more. Any other op raises, since its regrouping would be a different expression.
     """
+    if op.strip() not in _ASSOCIATIVE_OPS:
+        raise VerilogError(
+            f"parenthesize: op ({op!r}) must be one of {' '.join(_ASSOCIATIVE_OPS)}"
+        )
     if leaf < 1:
         raise VerilogError(f"parenthesize: leaf must be at least 1, got {leaf}")
     if not terms:

@@ -8,6 +8,7 @@ import pytest
 
 from genesispy import user_config
 from genesispy.config_handler import ConfigHandler
+from genesispy.run_config import RunConfig
 from genesispy.unique_module import UniqueModule
 
 
@@ -35,12 +36,7 @@ class _RealishManager:
     def __init__(
         self, top: str = "Top", synth_dir: str = "genesis_synth"
     ) -> None:
-        # ConfigHandler reads ``args.parameter`` and ``args.unq_style``.
-        class _Args:
-            parameter: list = []
-            unq_style = None
-
-        self.args = _Args()
+        self.args = RunConfig()
         self.top = top
         self.debug = 0
         self.src_path: list = []
@@ -125,10 +121,9 @@ def test_configure_get_round_trip() -> None:
 
 def test_get_configuration_sees_a_scoped_cli_override() -> None:
     """`_get_configuration("Top.WIDTH")` reads a `--parameter Top.WIDTH=` too."""
-    import argparse
     mgr = _RealishManager()
     # Re-init ConfigHandler with a scoped --parameter on the top.
-    mgr.args = argparse.Namespace(parameter=["Top.WIDTH=64"], unq_style=None)
+    mgr.args = RunConfig(parameter=["Top.WIDTH=64"])
     mgr.cfg_handler = ConfigHandler(mgr)
     top = _Top(mgr)
     top._instance_name = "Top"  # path segments derive from instance name

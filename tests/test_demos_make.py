@@ -16,6 +16,8 @@ from pathlib import Path
 
 import pytest
 
+from tests._parity_normalize import normalize
+from tests._parity_run import stage_py
 from tests._stale import ignore_stale
 
 DEMOS = Path(__file__).resolve().parents[1] / "demos"
@@ -27,6 +29,7 @@ DEMO_NAMES = [
     "include_examples",
     "pyinclude_examples",
 ]
+J2_DEMO_NAMES = [n for n in DEMO_NAMES if (DEMOS / n / "genesis_src.j2").is_dir()]
 
 def _have_make() -> bool:
     return shutil.which("make") is not None
@@ -74,12 +77,10 @@ def test_make_gen(demo_copy: Path) -> None:
     assert not (demo_copy / "genesis_synth" / "top.vlist").exists()
 
 
-@pytest.mark.parametrize("demo_copy", DEMO_NAMES, indirect=True)
+@pytest.mark.parametrize("demo_copy", J2_DEMO_NAMES, indirect=True)
 def test_make_gen_j2(demo_copy: Path) -> None:
     """The j2 twin sources elaborate via ``make gen-j2``; outputs land
     in a parallel ``genesis_synth.j2/`` tree."""
-    if not (demo_copy / "genesis_src.j2").is_dir():
-        pytest.skip(f"no genesis_src.j2/ in {demo_copy.name}")
     r = subprocess.run(
         ["make", "gen-j2"], cwd=demo_copy, capture_output=True, text=True,
         timeout=300,
@@ -150,7 +151,7 @@ _GEN_EX_EXPECTED = {
 def _copy_generation_examples(tmp_path: Path) -> Path:
     src = DEMOS / "generation_examples"
     dst = tmp_path / "generation_examples"
-    shutil.copytree(src, dst)
+    shutil.copytree(src, dst, ignore=ignore_stale)
     shutil.copy(DEMOS / "genesispy.mk", tmp_path / "genesispy.mk")
     return dst
 
@@ -161,6 +162,9 @@ def test_generation_examples_make(tmp_path: Path) -> None:
         ["make", "gen"], cwd=dst, capture_output=True, text=True, timeout=300,
     )
     assert r.returncode == 0, f"make gen failed:\n{r.stdout}\n{r.stderr}"
+    assert "genesispy" in r.stdout, (
+        f"genesispy recipe did not run (make may have used stale artefacts):\n{r.stdout}"
+    )
     for ex, want in _GEN_EX_EXPECTED.items():
         d = dst / f"genesis_synth_{ex}"
         assert d.is_dir(), f"missing output dir {d}"
@@ -363,3 +367,59 @@ def test_a_quoted_command_line_reaches_steady_state(tmp_path: Path, flags: str) 
     assert "genesispy" in r.stdout, r.stdout
     r = _make_gen(dst, f"EXTRA_FLAGS={flags}")
     assert "genesispy" not in r.stdout, r.stdout
+
+
+def _copy_regfile(tmp_path: Path) -> Path:
+    dst = tmp_path / "regfile"
+    shutil.copytree(DEMOS / "regfile", dst, ignore=ignore_stale)
+    shutil.copy(DEMOS / "genesispy.mk", tmp_path / "genesispy.mk")
+    return dst
+
+
+def _top_v(demo: Path) -> tuple[str, str]:
+    return ((demo / "genesis_synth" / "top.v").read_text(),
+            (demo / "genesis_synth.j2" / "top.v").read_text())
+
+
+def test_regfile_flavours_equal(tmp_path: Path) -> None:
+    """The j2 twin describes the same hardware, including the block that the
+    parity normaliser drops before it compares."""
+    dst = _copy_regfile(tmp_path)
+    _make(dst, "gen")
+    _make(dst, "gen-j2")
+    gen, j2 = _top_v(dst)
+    assert normalize(gen, ()) == normalize(j2, ())
+    assert "GENESISPY_SIM_STOP" in gen
+    assert "GENESISPY_SIM_STOP" in j2
+
+
+def test_parallel_flavours(tmp_path: Path) -> None:
+    """Under -j the two flavours must not share generated Python modules."""
+    dst = _copy_regfile(tmp_path)
+    _make(dst, "gen")
+    _make(dst, "gen-j2")
+    serial = _top_v(dst)
+    for run in range(5):
+        _make(dst, "cleangen")
+        _make(dst, "-j2", "gen", "gen-j2")
+        assert (dst / "genesis_raw").is_dir(), f"run {run}"
+        assert (dst / "genesis_raw.j2").is_dir(), f"run {run}"
+        assert _top_v(dst) == serial, f"run {run}"
+
+
+def test_gen_j2_has_own_log(tmp_path: Path) -> None:
+    """gen and gen-j2 write separate logs, so neither run removes the log of the other."""
+    dst = stage_py(tmp_path, "random_logic", DEMOS)
+    r = _make(dst, "-n", "gen-j2")
+    assert "--log genesispy.j2.log" in r.stdout, r.stdout
+    anchor = {"genesis_src": "module `mname` ();\n", "genesis_src.j2": "module {{ mname }} ();\n"}
+    line = {"genesis_src": '//; warning("staged")\n', "genesis_src.j2": '{% warning("staged") %}\n'}
+    for srcdir, text in anchor.items():
+        top = dst / srcdir / "top.vpy"
+        body = top.read_text()
+        assert text in body, top
+        top.write_text(body.replace(text, text + line[srcdir], 1))
+    _make(dst, "-j", "gen", "gen-j2")
+    for log in ("genesispy.log", "genesispy.j2.log"):
+        assert (dst / log).is_file(), log
+        assert "warning: " in (dst / log).read_text(), log

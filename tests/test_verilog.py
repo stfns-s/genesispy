@@ -2,7 +2,11 @@
 
 import json
 import re
+import shutil
+import subprocess
 from dataclasses import dataclass
+from decimal import Decimal
+from fractions import Fraction
 from pathlib import Path
 
 import pytest
@@ -135,6 +139,59 @@ def test_lit_rejects_zero_width():
         lit(0, 0)
 
 
+def test_lit_bool():
+    assert lit(True, 1, signed=False) == "1'd1"
+    assert lit(False, 4) == "4'sd0"
+
+
+def test_lit_integral_float():
+    assert lit(8 / 2, 8) == "8'sd4"
+
+
+def test_lit_fraction_raises():
+    with pytest.raises(VerilogError):
+        lit(2.5, 8)
+
+
+def test_lit_string_raises():
+    with pytest.raises(VerilogError):
+        lit("3", 8)
+
+
+def test_lit_integral_fraction():
+    assert lit(Fraction(4), 8) == "8'sd4"
+    assert lit(Decimal("-3.0"), 8) == "-8'sd3"
+
+
+def test_lit_fractional_fraction_raises():
+    with pytest.raises(VerilogError):
+        lit(Fraction(5, 2), 8)
+
+
+@pytest.mark.parametrize("value", [float("inf"), float("-inf"), float("nan"), Decimal("NaN")])
+def test_lit_non_finite_raises(value):
+    with pytest.raises(VerilogError):
+        lit(value, 8)
+
+
+def test_lit_numpy_bool_and_integer():
+    np = pytest.importorskip("numpy")
+    assert lit(np.True_, 1, signed=False) == "1'd1"
+    assert lit(np.False_, 4) == "4'sd0"
+    assert lit(np.int64(3), 8) == "8'sd3"
+    with pytest.raises(VerilogError, match="not a bool"):
+        lit(3, np.True_)
+    with pytest.raises(VerilogError, match="not a bool"):
+        verilog.decl(np.True_, True)
+
+
+def test_lit_width_rule():
+    assert lit(3, 8.0) == "8'sd3"
+    for width in (8.5, True, "8"):
+        with pytest.raises(VerilogError):
+            lit(3, width)
+
+
 @pytest.mark.parametrize(
     "args, kw, expect",
     [
@@ -236,12 +293,12 @@ def test_error_type_is_a_value_error():
 @pytest.mark.parametrize(
     "args, kwargs, expect",
     [
-        (("in", 8, 11), {}, "{ { 3 {in[7]} }, in }"),
-        (("in", 8, 9), {}, "{ { 1 {in[7]} }, in }"),
-        (("a", 4, 12), {}, "{ { 8 {a[3]} }, a }"),
+        (("in", 8, 11), {}, "$signed({ { 3 {in[7]} }, in })"),
+        (("in", 8, 9), {}, "$signed({ { 1 {in[7]} }, in })"),
+        (("a", 4, 12), {}, "$signed({ { 8 {a[3]} }, a })"),
         (("x", 8, 11), {"signed": False}, "{ { 3 {1'b0} }, x }"),
-        (("x", 7, 10), {"msb": 0}, "{ { 3 {x[0]} }, x }"),
-        (("x", 7, 10), {"msb": -2}, "{ { 3 {x[-2]} }, x }"),
+        (("x", 7, 10), {"msb": 0}, "$signed({ { 3 {x[0]} }, x })"),
+        (("x", 7, 10), {"msb": -2}, "$signed({ { 3 {x[-2]} }, x })"),
     ],
 )
 def test_sext_examples(args, kwargs, expect):
@@ -250,9 +307,9 @@ def test_sext_examples(args, kwargs, expect):
 
 def test_sext_reproduces_the_three_identical_template_sites():
     """functions/f_sh.vpy:25, f_shleft.vpy:21 and f_shright.vpy:23 are byte-identical."""
-    assert verilog.sext("in", 8, 11) == "{ { 3 {in[7]} }, in }"
-    assert verilog.sext("in", 4, 7) == "{ { 3 {in[3]} }, in }"
-    assert verilog.sext("in", 16, 19) == "{ { 3 {in[15]} }, in }"
+    assert verilog.sext("in", 8, 11) == "$signed({ { 3 {in[7]} }, in })"
+    assert verilog.sext("in", 4, 7) == "$signed({ { 3 {in[3]} }, in })"
+    assert verilog.sext("in", 16, 19) == "$signed({ { 3 {in[15]} }, in })"
 
 
 def test_sext_msb_defaults_to_the_top_bit():
@@ -288,6 +345,9 @@ _CONCAT_0_6_3 = json.loads(
 
 @pytest.mark.parametrize("term, from_w, to_w, msb, signed, text", _CONCAT_0_6_3["sext"])
 def test_sext_concat_text_matches_0_6_3(term, from_w, to_w, msb, signed, text):
+    """The signed form wraps the 0.6.3 text, which was an unsigned concatenation."""
+    if signed:
+        text = f"$signed({text})"
     assert verilog.sext(term, from_w, to_w, msb=msb, signed=signed) == text
     assert verilog.sext(term, from_w, to_w, msb=msb, signed=signed, form="concat") == text
 
@@ -347,7 +407,7 @@ def test_cast_keeps_the_width_checks():
 
 def test_default_is_concat():
     assert verilog.get_widen_form() == "concat"
-    assert verilog.sext("x", 8, 11) == "{ { 3 {x[7]} }, x }"
+    assert verilog.sext("x", 8, 11) == "$signed({ { 3 {x[7]} }, x })"
 
 
 def test_set_widen_form_changes_the_default():
@@ -359,7 +419,7 @@ def test_set_widen_form_changes_the_default():
 
 def test_call_form_overrides_the_default():
     verilog.set_widen_form("cast")
-    assert verilog.sext("x", 8, 11, form="concat") == "{ { 3 {x[7]} }, x }"
+    assert verilog.sext("x", 8, 11, form="concat") == "$signed({ { 3 {x[7]} }, x })"
 
 
 def test_clear_all_resets_the_default():
@@ -476,6 +536,23 @@ def test_decl_col_member_width_needs_no_signedness():
     assert verilog.decl(4, signed=False, pad=False, col=[100]) == "[ 3:0]"
 
 
+def test_decl_fractional_width_raises():
+    with pytest.raises(VerilogError):
+        verilog.decl(8.9, False)
+    assert verilog.decl(8.0, False) == "       [7:0]"
+
+
+def test_decl_bool_width_raises():
+    with pytest.raises(VerilogError):
+        verilog.decl(True, True)
+
+
+def test_decl_numeric_col_member_follows_the_width_rule():
+    with pytest.raises(VerilogError):
+        verilog.decl(4, signed=False, col=[8.5])
+    assert verilog.decl(4, signed=False, pad=False, col=[8.0]) == "[3:0]"
+
+
 def test_parenthesize_examples():
     assert verilog.parenthesize(list("abcd")) == "(a + b) + (c + d)"
     assert verilog.parenthesize(list("ab")) == "a + b"
@@ -513,6 +590,19 @@ def test_parenthesize_rejects_an_empty_list_or_a_zero_leaf():
         verilog.parenthesize([])
     with pytest.raises(VerilogError):
         verilog.parenthesize(list("ab"), leaf=0)
+
+
+@pytest.mark.parametrize("op", [" - ", " / ", " % ", " << ", " >> "])
+def test_parenthesize_non_associative_raises(op):
+    with pytest.raises(VerilogError):
+        verilog.parenthesize(list("abcd"), op=op)
+
+
+@pytest.mark.parametrize("op", ["+", "*", "&", "|", "^", "^~", "~^", "&&", "||"])
+def test_parenthesize_associative_unchanged(op):
+    spaced = f" {op} "
+    assert verilog.parenthesize(list("abcd"), op=spaced) == f"(a{spaced}b){spaced}(c{spaced}d)"
+    assert verilog.parenthesize(list("abc"), op=op) == f"(a{op}b){op}(c)"
 
 
 @pytest.mark.parametrize(
@@ -660,7 +750,7 @@ def test_cfg_setter_overrides_the_flag(tmp_path, monkeypatch, capsys):
     rc, text = _widen_run(tmp_path, monkeypatch, ["--verilog-default-widen-form", "cast"],
                           cfg=cfg)
     assert rc == 0
-    assert "assign y = { { 3 {x[7]} }, x };" in text
+    assert "assign y = $signed({ { 3 {x[7]} }, x });" in text
     assert "set_widen_form" not in capsys.readouterr().err
 
 
@@ -679,3 +769,123 @@ def test_elaboration_flag_clears_after_an_error(tmp_path, monkeypatch):
     rc, _ = _widen_run(tmp_path, monkeypatch, top=top)
     assert rc != 0
     assert cache.ELABORATING is False
+
+
+_SIGNED_V = "$signed({ { 4 {x[3]} }, x })"
+_SIGNED_SV = "signed'({ { 4 {x[3]} }, x })"
+
+
+def _gen(tmp_path, monkeypatch, files, top, *argv):
+    """Run the command on `files` with `top` as the input; return {output name: text}."""
+    from genesispy import cli
+
+    for name, text in files.items():
+        (tmp_path / name).write_text(text)
+    monkeypatch.chdir(tmp_path)
+    rc = cli.main(["-i", top, "-t", top.split(".")[0], "--out-dir", "o", "--raw-dir", "r",
+                   "--log", "/dev/null", *argv])
+    assert rc == 0
+    return {p.name: p.read_text() for p in (tmp_path / "o").iterdir()}
+
+
+def _lines(text, mark):
+    return [ln.split(mark, 1)[1].strip() for ln in text.splitlines() if mark in ln]
+
+
+_SEXT_TOP = "// got `verilog.sext('x', 4, 8)`\n"
+
+
+def test_sext_concat_signed_v(tmp_path, monkeypatch):
+    out = _gen(tmp_path, monkeypatch, {"top.vpy": _SEXT_TOP}, "top.vpy")
+    assert _lines(out["top.v"], "// got") == [_SIGNED_V]
+
+
+@pytest.mark.parametrize("top, argv", [("top.svpy", ()), ("top.vpy", ("-sv",))])
+def test_sext_concat_signed_sv(tmp_path, monkeypatch, top, argv):
+    out = _gen(tmp_path, monkeypatch, {top: _SEXT_TOP}, top, *argv)
+    assert _lines(out["top.sv"], "// got") == [_SIGNED_SV]
+
+
+def test_sext_concat_unsigned():
+    assert verilog.sext("x", 4, 8, signed=False) == "{ { 4 {1'b0} }, x }"
+
+
+def test_sext_cast_unchanged():
+    assert verilog.sext("x", 4, 8, form="cast") == "8'(signed'(x))"
+
+
+def test_pad_low_default_unchanged():
+    assert verilog.pad_low("x", 2) == "{ x, { 2 {1'b0} } }"
+
+
+def test_pad_low_signed(tmp_path, monkeypatch):
+    top = "// got `verilog.pad_low('x', 2, signed=True)`\n"
+    out = _gen(tmp_path, monkeypatch, {"top.svpy": top}, "top.svpy")
+    assert _lines(out["top.sv"], "// got") == ["signed'({ x, { 2 {1'b0} } })"]
+
+
+def test_pad_low_signed_outside_elaboration():
+    assert verilog.pad_low("x", 2, signed=True) == "$signed({ x, { 2 {1'b0} } })"
+
+
+def test_sext_outside_elaboration_is_dollar_signed():
+    assert verilog.sext("x", 4, 8) == _SIGNED_V
+
+
+def test_sext_in_include_snippet(tmp_path, monkeypatch):
+    """The module under elaboration decides, not the suffix of the snippet's own file."""
+    files = {"top.svpy": "//; include('snip.vpy')\n", "snip.vpy": _SEXT_TOP}
+    out = _gen(tmp_path, monkeypatch, files, "top.svpy")
+    assert _lines(out["top.sv"], "// got") == [_SIGNED_SV]
+
+
+@pytest.mark.parametrize("name, want", [("x.svpy", _SIGNED_SV), ("x.vpy", _SIGNED_V)])
+def test_sext_under_gvpy(tmp_path, capsys, name, want):
+    from genesispy.gvpy_cli import main
+
+    src = tmp_path / name
+    src.write_text(_SEXT_TOP)
+    assert main([str(src)]) == 0
+    assert _lines(capsys.readouterr().out, "// got") == [want]
+
+
+def test_sext_follows_the_module_under_nested_elaboration(tmp_path, monkeypatch):
+    files = {
+        "top.svpy": ("// before `verilog.sext('x', 4, 8)`\n"
+                     "//; kid = generate('kid', 'k0')\n"
+                     "// after `verilog.sext('x', 4, 8)`\n"),
+        "kid.vpy": "// child `verilog.sext('x', 4, 8)`\n",
+    }
+    out = _gen(tmp_path, monkeypatch, files, "top.svpy")
+    assert _lines(out["top.sv"], "// before") == [_SIGNED_SV]
+    assert _lines(out["top.sv"], "// after") == [_SIGNED_SV]
+    assert _lines(out["kid_unq1.v"], "// child") == [_SIGNED_V]
+
+
+_PRODUCT_TOP = (
+    "module `mname` (output signed [15:0] y);\n"
+    "  wire signed [3:0] x = 4'b1110;\n"
+    "  assign y = `verilog.sext('x', 4, 8)` * 3;\n"
+    "endmodule\n"
+)
+_PRODUCT_TB = (
+    "module tb;\n"
+    "  wire signed [15:0] y;\n"
+    "  top dut(.y(y));\n"
+    "  initial #1 $display(\"y=%0d\", y);\n"
+    "endmodule\n"
+)
+
+
+@pytest.mark.skipif(shutil.which("iverilog") is None, reason="iverilog not installed")
+@pytest.mark.parametrize("top, out, std", [("top.vpy", "top.v", "-g2005"),
+                                           ("top.svpy", "top.sv", "-g2012")])
+def test_sext_product_is_signed(tmp_path, monkeypatch, top, out, std):
+    texts = _gen(tmp_path, monkeypatch, {top: _PRODUCT_TOP}, top)
+    dut = tmp_path / out
+    dut.write_text(texts[out])
+    (tmp_path / "tb.v").write_text(_PRODUCT_TB)
+    subprocess.run(["iverilog", std, "-o", "sim.vvp", "tb.v", str(dut)], check=True,
+                   capture_output=True, text=True)
+    run = subprocess.run(["vvp", "-n", "sim.vvp"], check=True, capture_output=True, text=True)
+    assert "y=-6" in run.stdout.splitlines()

@@ -190,6 +190,37 @@ def test_unterminated_expression(tmp_path):
         parse_vpy(str(p), syntax="j2")
 
 
+@pytest.mark.parametrize("opener, message", [
+    ("{% x = 1\n", "unterminated {% ... %}"),
+    ("// {{ unterminated\n", "unterminated {{ ... }}"),
+])
+def test_unterminated_messages(tmp_path, opener, message):
+    p = _vpy(tmp_path, "module top;\n" + opener + "endmodule\n")
+    with pytest.raises(ParseError) as ei:
+        parse_vpy(str(p), syntax="j2")
+    assert ei.value.msg == f"{p}:2: {message}"
+
+
+@pytest.mark.parametrize("comment", ["# don't change", "# width (bits", '# a "quote', "# [x {"])
+def test_directive_comment_holds_quotes_and_brackets(tmp_path, comment):
+    template = "{% W = 4  COMMENT %}\nwire [{{ W-1 }}:0] a = 4'b0;\n{# x #}\nendmodule\n"
+    plain = _exec_body(parse_vpy(str(_vpy(tmp_path, template.replace("  COMMENT", ""))),
+                                 syntax="j2"))
+    out = _exec_body(parse_vpy(str(_vpy(tmp_path, template.replace("COMMENT", comment))),
+                               syntax="j2"))
+    assert out == plain == "wire [3:0] a = 4'b0;\n\nendmodule"
+
+
+def test_expression_comment_ends_at_line_end(tmp_path):
+    p = _vpy(tmp_path, "x = {{ 1 +  # it's (\n 2 }} y\n")
+    assert _exec_body(parse_vpy(str(p), syntax="j2")) == "x = 3 y"
+
+
+def test_j2_hash_inside_string(tmp_path):
+    p = _vpy(tmp_path, '// {{ "a#b" }}\n')
+    assert _exec_body(parse_vpy(str(p), syntax="j2")) == "// a#b"
+
+
 def test_unterminated_comment(tmp_path):
     p = _vpy(tmp_path, "x = {# stuff\n")
     with pytest.raises(ParseError, match="unterminated"):
@@ -234,6 +265,22 @@ def test_tab_in_directive_indent(tmp_path):
     p = _vpy(tmp_path, "{%\tx = 1 %}\n")
     with pytest.raises(ParseError, match="tab character"):
         parse_vpy(str(p), syntax="j2")
+
+
+@pytest.mark.parametrize("indent, msg", [("\t", "tab character"), ("  ", "misaligned")])
+def test_leading_blank_directive_indent_error_names_its_line(tmp_path, indent, msg):
+    p = _vpy(tmp_path, f"module top;\n{{%\n\n{indent}x = 1\n%}}\nendmodule\n")
+    with pytest.raises(ParseError, match=f":4: {msg}"):
+        parse_vpy(str(p), syntax="j2")
+
+
+def test_block_of_unknown_kind_matches_only_on_top():
+    from genesispy.template.parser import _j2_match, _j2_opener_kind
+
+    kind = _j2_opener_kind(["    x = (1 +", "  2):"], 4)
+    assert _j2_match([(0, "for"), (1, kind)], "for") == 1
+    assert _j2_match([(0, "for"), (1, kind), (2, "if")], "for") == 0
+    assert _j2_match([(0, kind), (1, "if")], "for") is None
 
 
 # ---------------------------------------------------------------------------
@@ -387,6 +434,44 @@ def test_double_close_sentinel_then_bare_errors(tmp_path):
         parse_vpy(str(p), syntax="j2")
 
 
+def test_second_bare_endfor_errors(tmp_path):
+    src = textwrap.dedent("""\
+        module top;
+        {% for i in range(2): %}
+        wire a;
+        {% endfor %}
+        {% endfor %}
+        """)
+    p = _vpy(tmp_path, src)
+    with pytest.raises(ParseError, match="without matching opener"):
+        parse_vpy(str(p), syntax="j2")
+
+
+def test_endfor_closes_a_for_in_its_else_branch(tmp_path):
+    src = textwrap.dedent("""\
+        {% for i in range(2): %}
+        x{{ i }}
+        {% else: %}
+        done
+        {% endfor %}
+        after
+        """)
+    p = _vpy(tmp_path, src)
+    assert _exec_body(parse_vpy(str(p), syntax="j2")) == "x0\nx1\ndone\nafter"
+
+
+def test_end_comment_with_no_open_block_of_its_kind_is_a_comment(tmp_path):
+    src = textwrap.dedent("""\
+        {% for i in range(2): %}
+        x{{ i }}
+        {%     # end try %}
+        {% endfor %}
+        after
+        """)
+    p = _vpy(tmp_path, src)
+    assert _exec_body(parse_vpy(str(p), syntax="j2")) == "x0\nx1\nafter"
+
+
 def test_genesis_directive_passes_through_in_j2_mode(tmp_path):
     # `//;` is the genesis-mode directive sentinel; in j2 mode it has
     # no special meaning and must round-trip as plain Verilog text. Guards
@@ -451,3 +536,41 @@ def test_roundtrip_equivalence(tmp_path):
     out_g = _exec_body(parse_vpy(str(pg)))
     out_j = _exec_body(parse_vpy(str(pj), syntax="j2"))
     assert out_g == out_j
+
+
+def _expand_j2(tmp_path, template: str) -> str:
+    import genesispy
+
+    src = tmp_path / "top.vpy"
+    src.write_text(template)
+    return genesispy.expand(src, param_footer=False, j2=True)
+
+
+def test_j2_multiline_string_value(tmp_path):
+    text = _expand_j2(tmp_path, '{% s = """a\nb""" %}\nmodule top;\n{% for i in range(1): %}\n'
+                      "{%     t = '''c\n  d''' %}\n// {{ repr(s) }} {{ repr(t) }}\n{% endfor %}\n"
+                      "endmodule\n")
+    assert "// 'a\\nb' 'c\\n  d'\n" in text
+
+
+def test_j2_line_map_inside_multiline_directive(tmp_path):
+    with pytest.raises(ValueError) as ei:
+        _expand_j2(tmp_path, "module top;\n{% x = max(1,\n            2,\n"
+                   "            int('x')) %}\nendmodule\n")
+    assert f'File "{tmp_path / "top.vpy"}", line 4' in "".join(ei.value.__notes__)
+
+
+def test_j2_backslash_continuation_across_directives(tmp_path):
+    p = _vpy(tmp_path, "{% x = 1 + \\ %}\n{% 2 %}\nwire [{{ x }}:0] w;\n")
+    src = parse_vpy(str(p), syntax="j2")
+    lines = [ln for ln in src.splitlines() if ln.startswith("# line")]
+    assert [ln.split()[2] for ln in lines] == ["1", "3"]
+    assert _exec_body(src) == "wire [3:0] w;"
+
+
+def test_j2_bracket_across_comment_closed_directives(tmp_path):
+    p = _vpy(tmp_path, "{% x = max(1,  # c %}\n{%     2)  # d %}\nwire [{{ x }}:0] w;\n")
+    src = parse_vpy(str(p), syntax="j2")
+    lines = [ln for ln in src.splitlines() if ln.startswith("# line")]
+    assert [ln.split()[2] for ln in lines] == ["1", "3"]
+    assert _exec_body(src) == "wire [2:0] w;"

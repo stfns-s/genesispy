@@ -21,6 +21,8 @@ from __future__ import annotations
 import json
 
 import builtins
+import copy
+import itertools
 import os
 import pprint
 import re
@@ -67,9 +69,6 @@ PRIORITY_LABELS: dict[int, str] = {
     int(Priority.INHERITANCE):         "parent instantiation",
     int(Priority.IMMUTABLE):           "forced (force_param)",
 }
-
-# report_unused() kinds, the values --strict-unused accepts besides "all".
-UNUSED_KINDS = ("overrides", "entries", "keys")
 
 
 def priority_label(priority: Optional[int]) -> str:
@@ -126,6 +125,37 @@ def _default_entries(tree: dict, trail: tuple[str, ...]) -> Iterable[tuple[tuple
             yield from _default_entries(value, (*trail, key))
 
 
+def _split_param_name(
+    lhs: str, spec: str, what: str = "-parameter spec"
+) -> tuple[Optional[tuple[str, ...]], str]:
+    """Split the name side of a command-line parameter into ``(path, name)``.
+
+    The rightmost ``.`` separates instance path from parameter name
+    (Genesis2 ConfigHandler.pm:355-367). Errors read "Malformed <what>
+    '<spec>': ...". Raises :class:`ParameterError` on a colon, an empty name
+    or an empty path segment.
+    """
+    lhs = lhs.strip()
+    if ":" in lhs:
+        # Perl supports NAME:TYPE=VAL; not yet ported. Reject explicitly
+        # rather than silently strip a trailing ':'.
+        raise reporting.ParameterError(
+            f"Malformed {what} '{spec}': "
+            "colon not allowed in parameter spec "
+            "(':TYPE' annotations not supported)"
+        )
+    if not lhs:
+        raise reporting.ParameterError(
+            f"Malformed {what} '{spec}': empty name"
+        )
+    segs, leaf = _split_dotted_name(lhs)
+    if segs is None and "." in lhs:
+        raise reporting.ParameterError(
+            f"Malformed {what} '{spec}': empty path segment or empty name"
+        )
+    return segs, leaf
+
+
 def _parse_cmdln_param(
     spec: str,
 ) -> tuple[Optional[tuple[str, ...]], str, Any]:
@@ -144,24 +174,7 @@ def _parse_cmdln_param(
             f"Malformed -parameter spec '{spec}': expected NAME=VALUE"
         )
     lhs, _, val = spec.partition("=")
-    lhs = lhs.strip()
-    if ":" in lhs:
-        # Perl supports NAME:TYPE=VAL; not yet ported. Reject explicitly
-        # rather than silently strip a trailing ':'.
-        raise reporting.ParameterError(
-            f"Malformed -parameter spec '{spec}': "
-            "colon not allowed in parameter spec "
-            "(':TYPE' annotations not supported)"
-        )
-    if not lhs:
-        raise reporting.ParameterError(
-            f"Malformed -parameter spec '{spec}': empty name"
-        )
-    segs, leaf = _split_dotted_name(lhs)
-    if segs is None and "." in lhs:
-        raise reporting.ParameterError(
-            f"Malformed -parameter spec '{spec}': empty path segment or empty name"
-        )
+    segs, leaf = _split_param_name(lhs, spec)
     return segs, leaf, _coerce_scalar(val)
 
 
@@ -245,7 +258,8 @@ def _require_dotted(method: str, name: Any) -> tuple[tuple[str, ...], str]:
 # spelling; ``Val`` is what ``--json-out`` writes (Perl's WriteXml schema), so
 # a snapshot can be fed back through ``--json-cfg``. ``InstancePath`` (Perl's
 # pointer-to-instance form) is accepted by the validator but has no value
-# here: such a parameter reads as absent.
+# here: such a parameter reads as absent, as does one whose value holds an
+# ``{"InstancePath": ...}`` dict at any depth.
 _PARAM_VALUE_KEYS = ("__Val__", "Val", "__ArrayType__", "__HashType__", "InstancePath")
 
 # Sentinel returned by _find_param when no matching Parameter exists.
@@ -274,7 +288,26 @@ def _node_subinstances(node: dict) -> list:
     return items if isinstance(items, list) else []
 
 
+def _holds_instance_path(v: Any) -> bool:
+    """True when ``v`` is, or holds at any depth, an ``{"InstancePath": ...}``
+    dict, the form ``--json-out`` writes for a module instance."""
+    if isinstance(v, list):
+        return any(_holds_instance_path(x) for x in v)
+    if isinstance(v, dict):
+        return set(v) == {"InstancePath"} or any(_holds_instance_path(x) for x in v.values())
+    return False
+
+
+def _value_holds_instance_path(item: dict) -> bool:
+    return any(_holds_instance_path(item.get(k))
+               for k in ("__Val__", "Val", "__ArrayType__", "__HashType__"))
+
+
 def _param_value(item: dict) -> Any:
+    # Perl resolves an instance path back to the object. genesispy does not,
+    # so a value holding one has no effect, like a bare InstancePath item.
+    if _value_holds_instance_path(item):
+        return _MISSING
     if "__Val__" in item:
         return _normalise_value(item["__Val__"])
     if "Val" in item:
@@ -343,7 +376,8 @@ def _validate_param_db(db: Any, path: str) -> None:
     """Reject a config tree that does not have the ``HierarchyTop`` shape.
 
     Mirrors the checks Perl makes while reading (ConfigHandler.pm:833-914):
-    a single ``HierarchyTop`` root; ``Parameters`` a list of objects each
+    a single ``HierarchyTop`` root that, unless empty, carries a string
+    ``InstanceName`` (ConfigHandler.pm:844-846); ``Parameters`` a list of objects each
     with a non-empty ``Name`` and exactly one value key; no duplicate
     names on one node; ``SubInstances`` a list of objects each with an
     ``InstanceName``. ``""`` stands for an empty list (what
@@ -354,6 +388,11 @@ def _validate_param_db(db: Any, path: str) -> None:
 
     if not isinstance(db, dict) or set(db) != {"HierarchyTop"}:
         fail("root", "expected a single HierarchyTop object")
+    root = db["HierarchyTop"]
+    if isinstance(root, dict) and root:
+        iname = root.get("InstanceName")
+        if not isinstance(iname, str) or not iname:
+            fail("HierarchyTop", "InstanceName missing or not a non-empty string")
 
     def check_node(node: Any, where: str) -> None:
         if not isinstance(node, dict):
@@ -419,23 +458,78 @@ def _json_scoped_entries(db: Any) -> dict[tuple[tuple[str, ...], str], dict]:
     return out
 
 
-def _deep_merge(dst: dict, src: dict) -> dict:
-    """Recursively merge ``src`` into ``dst`` in place, returning ``dst``.
+def _fresh(value: Any) -> Any:
+    """A deep copy of a list or dict, so a template that changes the value in
+    place cannot change it for the next instance; any other value as is."""
+    return copy.deepcopy(value) if isinstance(value, (list, dict)) else value
 
-    Dicts merge key-by-key; matching list values concatenate; everything
-    else in ``src`` overwrites ``dst``. Used by ConfigHandler.read_json
-    (also reachable via ``include('foo.json')`` from a ``.cfg``) so a
-    sequence of include() calls accumulates into the same `_param_db`
-    rather than clobbering prior reads.
-    """
-    for k, v in src.items():
-        if k in dst and isinstance(dst[k], dict) and isinstance(v, dict):
-            _deep_merge(dst[k], v)
-        elif k in dst and isinstance(dst[k], list) and isinstance(v, list):
-            dst[k] = dst[k] + v
+
+def _warn_instance_paths(node: dict, shown: str, path: tuple[str, ...]) -> None:
+    """One warning per parameter of ``node`` and its sub-instances whose value
+    holds an ``{"InstancePath": ...}`` dict. ``path`` is the dotted path of ``node``."""
+    for item in _node_params(node):
+        if "InstancePath" in item or _value_holds_instance_path(item):
+            dotted = ".".join((*path, item["Name"]))
+            reporting.warning(
+                f"{shown}: parameter '{dotted}' holds an InstancePath value, "
+                f"which genesispy does not resolve: the entry has no effect"
+            )
+    for sub in _node_subinstances(node):
+        _warn_instance_paths(sub, shown, path + (sub["InstanceName"],))
+
+
+def _json_params(
+    node: dict, path: tuple[str, ...] = ()
+) -> Iterable[tuple[tuple[str, ...], str]]:
+    """``(path below the root, name)`` of every parameter a config node and
+    its sub-instances name."""
+    for item in _node_params(node):
+        yield path, item["Name"]
+    for sub in _node_subinstances(node):
+        yield from _json_params(sub, path + (sub["InstanceName"],))
+
+
+def _merge_json_node(
+    dst: dict, src: dict, top: str, path: tuple[str, ...],
+    files: dict[tuple[tuple[str, ...], str], str], now: str,
+) -> None:
+    """Merge config node ``src`` into ``dst`` in place. ``Parameters`` match on
+    ``Name`` and the later value wins with a warning, ``SubInstances`` match on
+    ``InstanceName`` and merge recursively, any other key of ``src`` replaces
+    that of ``dst``. ``files`` maps a parameter to the file that set it, ``top``
+    is the root's instance name for messages."""
+    for key, val in src.items():
+        if key not in ("Parameters", "SubInstances"):
+            dst[key] = val
+    params = _node_params(dst)
+    index = {item["Name"]: i for i, item in enumerate(params)}
+    for item in _node_params(src):
+        name = item["Name"]
+        if name in index:
+            dotted = ".".join((*filter(None, (top,)), *path, name))
+            reporting.warning(
+                f"json config: redefinition of '{dotted}' "
+                f"(was set at '{files.get((path, name))}', now at '{now}')"
+            )
+            params[index[name]] = item
         else:
-            dst[k] = v
-    return dst
+            index[name] = len(params)
+            params.append(item)
+    if params:
+        dst["Parameters"] = params
+    subs = _node_subinstances(dst)
+    by_name: dict[str, dict] = {}
+    for sub in subs:
+        by_name.setdefault(sub["InstanceName"], sub)
+    for sub in _node_subinstances(src):
+        iname = sub["InstanceName"]
+        if iname in by_name:
+            _merge_json_node(by_name[iname], sub, top, path + (iname,), files, now)
+        else:
+            by_name[iname] = sub
+            subs.append(sub)
+    if subs:
+        dst["SubInstances"] = subs
 
 
 class ConfigHandler:
@@ -458,17 +552,28 @@ class ConfigHandler:
         # configure() takes the dotted form only (ConfigHandler.pm:1349).
         self._cmdln_scoped_db: dict[tuple[tuple[str, ...], str], dict] = {}
         self._cfg_scoped_db: dict[tuple[tuple[str, ...], str], dict] = {}
-        # Overrides a lookup has consumed; report_unused() lists the rest.
+        # The three path-addressed stores merged, and its keys under every
+        # prefix of their path; built on first use and dropped by
+        # _drop_scoped_map on every write to the .cfg or JSON store. The
+        # command-line store is filled in __init__, before the map exists.
+        self._scoped_map: Optional[dict[tuple[tuple[str, ...], str], dict]] = None
+        self._scoped_under: dict[tuple[str, ...], list[tuple[tuple[str, ...], str]]] = {}
+        # Bare overrides a lookup has consumed, and the (instance_path, name)
+        # pairs looked up, filed under every prefix of the path so a cache hit
+        # finds its subtree; report_unused() lists the overrides neither covers.
         self._used: set[tuple] = set()
+        self._read_under: dict[tuple[str, ...], set[tuple[tuple[str, ...], str]]] = {}
 
         # File names recorded for diagnostics.
         self._json_in_filenames: list[str] = []
+        self._json_shown: list[str] = []
+        # (path below the root, name) of each JSON parameter -> the file that set it.
+        self._json_param_files: dict[tuple[tuple[str, ...], str], str] = {}
         self._json_out_filename: Optional[str] = None
         self._cfg_in_filenames: list[str] = []
 
-        # Module uniquification style. Read from manager.args.unq_style if
-        # present, default 'numeric'. Mirrors Perl ConfigHandler.UnqStyle.
-        self.unq_style: str = manager.args.unq_style or "numeric"
+        # Module uniquification style. Mirrors Perl ConfigHandler.UnqStyle.
+        self.unq_style: str = manager.args.unq_style
         if self.unq_style not in ("numeric", "param"):
             raise reporting.GenesisPyError(
                 f"Invalid unq_style {self.unq_style!r}; expected 'numeric' or 'param'"
@@ -481,11 +586,10 @@ class ConfigHandler:
         self._defaults_taken: set[tuple[str, str]] = set()
         self._defaults_forced: set[tuple[str, str]] = set()
         # --defaults-entry: the entry the top reads before its own.
-        self.top_entry: Optional[str] = getattr(manager.args, "defaults_entry", None)
+        self.top_entry: Optional[str] = manager.args.defaults_entry
 
-        # Parse ``manager.args.parameter`` if present (list of NAME=VALUE).
         self._init_cmdln_from_manager()
-        for name in getattr(manager.args, "defaults", None) or []:
+        for name in manager.args.defaults:
             resolve = getattr(manager, "_resolve_cfg_path", None)
             self.read_defaults(resolve(name) if resolve else name, shown=name)
         if self.top_entry is not None:
@@ -499,16 +603,21 @@ class ConfigHandler:
     # Cmd-line parameter ingestion                                       #
     # ------------------------------------------------------------------ #
     def _init_cmdln_from_manager(self) -> None:
-        params: Optional[Iterable[str]] = self.manager.args.parameter
-        if not params:
-            return
-        bare_ok = getattr(self.manager.args, "params_global", False)
-        for spec in params:
-            path, name, val = _parse_cmdln_param(spec)
+        bare_ok = self.manager.args.params_global
+        native = "parameter_values key"
+        parsed = itertools.chain(
+            (("-p", spec, *_parse_cmdln_param(spec)) for spec in self.manager.args.parameter),
+            (
+                (native, key, *_split_param_name(key, key, native), copy.deepcopy(value))
+                for key, value in self.manager.args.parameter_values.items()
+            ),
+        )
+        for what, spec, path, name, val in parsed:
             if path is None and not bare_ok:
+                fix = ("PATH.NAME=VALUE or pass --params-global" if what == "-p"
+                       else "PATH.NAME or set params_global")
                 raise reporting.ParameterError(
-                    f"-p {spec!r} has no instance path: write PATH.NAME=VALUE "
-                    "or pass --params-global"
+                    f"{what} {spec!r} has no instance path: write {fix}"
                 )
             entry = {
                 "value": val,
@@ -598,18 +707,22 @@ class ConfigHandler:
                 (self._defaults_forced if forced else self._defaults_taken).add(
                     (entry_name, name))
                 if not found:
-                    found, value = True, entry["params"][name]
+                    found, value = True, _fresh(entry["params"][name])
         return found, value
 
     # ------------------------------------------------------------------ #
     # JSON I/O                                                           #
     # ------------------------------------------------------------------ #
-    def read_json(self, path: str) -> None:
+    def read_json(self, path: str, shown: Optional[str] = None) -> None:
         """Read a JSON config file and merge it into the in-memory database.
 
-        Repeated calls deep-merge into ``_param_db`` (matching dicts merge
-        key-by-key; matching lists concatenate).
+        A later file merges into the earlier ones: ``SubInstances`` match on
+        ``InstanceName`` and ``Parameters`` on ``Name``, recursively. A
+        parameter both files set takes the later value, with a warning. Raises
+        ConfigError when the two roots carry different ``InstanceName``
+        values. ``shown`` is the name the merge messages use, default ``path``.
         """
+        shown = path if shown is None else shown
         try:
             new_db = json_io.read_json(path)
         except FileNotFoundError as exc:
@@ -620,11 +733,23 @@ class ConfigHandler:
                 location=f"{path}:{exc.lineno}",
             ) from exc
         _validate_param_db(new_db, path)
-        self._json_in_filenames.append(path)
+        new_root = new_db["HierarchyTop"]
+        _warn_instance_paths(new_root, shown, tuple(filter(None, (new_root.get("InstanceName"),))))
         if not self._param_db:
             self._param_db = new_db
         else:
-            _deep_merge(self._param_db, new_db)
+            root = self._param_db["HierarchyTop"]
+            was, now = root.get("InstanceName"), new_root.get("InstanceName")
+            if was is not None and now is not None and was != now:
+                raise reporting.ConfigError(
+                    f"{shown}: top InstanceName {now!r} does not match {was!r} "
+                    f"of {self._json_shown[0]}"
+                )
+            _merge_json_node(root, new_root, was or now, (), self._json_param_files, shown)
+        self._json_in_filenames.append(path)
+        self._json_shown.append(shown)
+        self._json_param_files.update(dict.fromkeys(_json_params(new_root), shown))
+        self._drop_scoped_map()
 
     def write_json(self, path: str, top_inst: Any = None) -> None:
         """Serialise the elaborated module tree at ``top_inst`` as a
@@ -652,6 +777,8 @@ class ConfigHandler:
         self._json_out_filename = path
         directory = os.path.dirname(path)
         stem, ext = os.path.splitext(os.path.basename(path))
+        # The full tree holds every item of the other two, so a value JSON
+        # cannot hold fails on the first file, before any file is opened.
         for variant, fname in (
             ("full", path),
             ("small", os.path.join(directory, f"{stem}-small{ext}")),
@@ -679,7 +806,7 @@ class ConfigHandler:
                 "accepted; convert with genesispy-xml2json first"
             )
         if ext == ".json":
-            self.read_json(resolved)
+            self.read_json(resolved, shown=path)
         else:
             self.read_cfg(resolved)
 
@@ -698,7 +825,9 @@ class ConfigHandler:
         """
         if not os.path.isfile(path):
             raise reporting.ConfigError(f".cfg config file not found: {path}")
-        path = os.path.abspath(path)
+        from .manager import absolute_path
+
+        path = absolute_path(path)
         self._cfg_in_filenames.append(path)
 
         # Perl's .cfg sandbox (ConfigHandler.pm:244-258) injects:
@@ -769,7 +898,7 @@ class ConfigHandler:
         rec = self._cmdln_db.get(name)
         if rec is None:
             return None
-        return rec.get("value")
+        return _fresh(rec.get("value"))
 
     def cmdln_db_snapshot(self) -> dict[str, dict]:
         """Shallow copy of the flat command-line override DB.
@@ -785,33 +914,75 @@ class ConfigHandler:
         """Shallow copy of the hierarchical (path, name) -> entry DB."""
         return dict(self._cmdln_scoped_db)
 
-    def scoped_db_snapshot(self) -> dict[tuple[tuple[str, ...], str], dict]:
-        """Every path-addressed value -- JSON parameters, ``configure()``
-        paths and ``--parameter PATH.NAME`` -- merged in that priority
-        order. Read-only view; feeds the dedup subtree signature (Perl
-        ``BuildParamPathMaps``, ConfigHandler.pm:398-410)."""
-        merged = _json_scoped_entries(self._param_db)
-        merged.update(self._cfg_scoped_db)
-        merged.update(self._cmdln_scoped_db)
-        return merged
+    def scoped_entries_below(
+        self, instance_path: tuple[str, ...]
+    ) -> list[tuple[tuple[str, ...], str, Any]]:
+        """``(path relative to instance_path, name, value)``, unordered, of every
+        path-addressed value -- ``configure()`` paths, JSON parameters and
+        ``--parameter PATH.NAME`` -- at ``instance_path`` or below it. Each
+        ``(path, name)`` holds the value the lookup returns there: the scoped
+        command line, else the higher stored priority, ``.cfg`` on a tie.
+        Feeds the dedup subtree signature (Perl ``BuildParamPathMaps``,
+        ConfigHandler.pm:398-410). The merged map is built once and kept until
+        a write to one of the three stores."""
+        merged = self._merged_scoped_map()
+        n = len(instance_path)
+        return [(path[n:], name, merged[(path, name)]["value"])
+                for path, name in self._scoped_under.get(instance_path, ())]
+
+    def _merged_scoped_map(self) -> dict[tuple[tuple[str, ...], str], dict]:
+        if self._scoped_map is None:
+            # configure(priority=N) can outrank JSON, so merge by stored
+            # priority as _get_configuration_with_priority does.
+            merged = dict(self._cfg_scoped_db)
+            for key, entry in _json_scoped_entries(self._param_db).items():
+                cur = merged.get(key)
+                if cur is None or int(entry["priority"]) > int(cur["priority"]):
+                    merged[key] = entry
+            merged.update(self._cmdln_scoped_db)
+            under: dict[tuple[str, ...], list[tuple[tuple[str, ...], str]]] = {}
+            for path, name in merged:
+                for d in range(1, len(path) + 1):
+                    under.setdefault(path[:d], []).append((path, name))
+            self._scoped_map, self._scoped_under = merged, under
+        return self._scoped_map
+
+    def _drop_scoped_map(self) -> None:
+        """Invalidate the merged map; every writer of ``_cfg_scoped_db`` or
+        ``_param_db`` calls it. ``_cmdln_scoped_db`` is written only in
+        ``__init__``, before the map can exist."""
+        self._scoped_map = None
+        self._scoped_under = {}
 
     def scoped_overrides_for(self, instance_path: tuple[str, ...]) -> dict[str, Any]:
-        """``{name: value}`` of every scoped override addressed to exactly
-        ``instance_path``; marks each as used."""
-        out: dict[str, Any] = {}
-        for tag, db in (("cfg_scoped", self._cfg_scoped_db),
-                        ("cmdln_scoped", self._cmdln_scoped_db)):
-            for (path, name), entry in db.items():
-                if path == instance_path:
-                    out[name] = entry["value"]
-                    self._used.add((tag, path, name))
-        # The instance never looks the name up itself once a scoped value is
-        # applied, so a bare override of the same name counts as consumed
-        # (outranked, not misspelled).
-        for name in out:
-            if name in self._cmdln_db:
-                self._used.add(("cmdln", name))
+        """``{name: value}`` of the ``configure()`` and ``--parameter PATH.NAME``
+        values addressed to exactly ``instance_path``, the command line on top.
+        Names a ``unique_inst_param`` module and keys an ``ununique_inst``
+        registry entry; marks nothing used."""
+        out = {name: entry["value"] for (path, name), entry in self._cfg_scoped_db.items()
+               if path == instance_path}
+        out.update((name, entry["value"]) for (path, name), entry in self._cmdln_scoped_db.items()
+                   if path == instance_path)
         return out
+
+    def mirror_reads(self, src_path: tuple[str, ...], dst_path: tuple[str, ...]) -> None:
+        """Record every lookup made at ``src_path`` or below it as made at the
+        same relative path under ``dst_path``: a cached instance served as a
+        clone at ``dst_path`` reads what its source read, so the overrides
+        addressed to the clone count as used exactly where the source's did."""
+        n = len(src_path)
+        for path, name in list(self._reads_below(src_path)):
+            self._record_read(dst_path + path[n:], name)
+
+    def _reads_below(self, path: tuple[str, ...]) -> set[tuple[tuple[str, ...], str]]:
+        return self._read_under.get(path, set())
+
+    def _record_read(self, path: tuple[str, ...], name: str) -> None:
+        for d in range(1, len(path) + 1):
+            self._read_under.setdefault(path[:d], set()).add((path, name))
+
+    def _was_read(self, path: tuple[str, ...], name: str) -> bool:
+        return (path, name) in self._read_under.get(path, ())
 
     def report_unused(self) -> list[tuple[str, str]]:
         """``(kind, message)`` per command-line or ``.cfg`` override no lookup
@@ -827,10 +998,10 @@ class ConfigHandler:
             if ("cmdln", name) not in self._used:
                 found.append((name, "--parameter"))
         for (path, name) in self._cmdln_scoped_db:
-            if ("cmdln_scoped", path, name) not in self._used:
+            if not self._was_read(path, name):
                 found.append((dotted(path, name), "--parameter"))
         for (path, name) in self._cfg_scoped_db:
-            if ("cfg_scoped", path, name) not in self._used:
+            if not self._was_read(path, name):
                 found.append((dotted(path, name), "configure()"))
         msgs = [("overrides", f"override {spec} was never used ({src})")
                 for spec, src in sorted(found)]
@@ -892,6 +1063,7 @@ class ConfigHandler:
                 f"now at {source_file!r})"
             )
         self._cfg_scoped_db[key] = entry
+        self._drop_scoped_map()
 
     def _address(
         self, method: str, name: str, instance_path: Optional[tuple[str, ...]]
@@ -942,35 +1114,43 @@ class ConfigHandler:
             name, instance_path=instance_path
         )
 
+    def peek_configuration(
+        self, name: str, *, instance_path: tuple[str, ...]
+    ) -> tuple[Optional[object], Optional[int]]:
+        """Like :meth:`get_configuration_with_priority` at ``instance_path``,
+        but marks nothing used. Names a ``unique_inst_param`` module."""
+        return self._get_configuration_with_priority(
+            name, instance_path=instance_path, record=False
+        )
+
     def _get_configuration_with_priority(
         self,
         name: str,
         *,
         instance_path: Optional[tuple[str, ...]] = None,
+        record: bool = True,
     ) -> tuple[Optional[object], Optional[int]]:
-        candidates: list[tuple[int, object]] = []
+        scoped = cfg_scoped = None
+        if instance_path is not None:
+            scoped = self._cmdln_scoped_db.get((instance_path, name))
+            cfg_scoped = self._cfg_scoped_db.get((instance_path, name))
+        cmd = self._cmdln_db.get(name)
 
         # Every source that names the parameter counts as consumed, even
         # when a higher-priority source outranks it: layering the same
         # parameter across sources is legitimate and must not warn.
-        if instance_path is not None:
-            scoped = self._cmdln_scoped_db.get((instance_path, name))
-            cfg_scoped = self._cfg_scoped_db.get((instance_path, name))
-            if scoped is not None:
-                self._used.add(("cmdln_scoped", instance_path, name))
-            if cfg_scoped is not None:
-                self._used.add(("cfg_scoped", instance_path, name))
-            if scoped is not None:
-                return scoped["value"], int(scoped["priority"])
-            if cfg_scoped is not None:
-                candidates.append(
-                    (cfg_scoped["priority"], cfg_scoped["value"])
-                )
-
-        cmd = self._cmdln_db.get(name)
-        if cmd is not None:
+        if record and instance_path is not None:
+            self._record_read(instance_path, name)
+        if record and cmd is not None:
             self._used.add(("cmdln", name))
-            candidates.append((cmd["priority"], cmd["value"]))
+        if scoped is not None:
+            return scoped["value"], int(scoped["priority"])
+
+        candidates: list[tuple[int, object]] = []
+        if cfg_scoped is not None:
+            candidates.append((cfg_scoped["priority"], cfg_scoped["value"]))
+        if cmd is not None:
+            candidates.append((cmd["priority"], _fresh(cmd["value"])))
 
         param_val = self._param_lookup(name, instance_path)
         if param_val is not _MISSING:
@@ -1007,6 +1187,7 @@ class ConfigHandler:
                 f"'{name}' (was {self._cfg_scoped_db[key]['value']!r})"
             )
             del self._cfg_scoped_db[key]
+            self._drop_scoped_map()
 
     # ------------------------------------------------------------------ #
     # Pretty printing                                                    #
@@ -1122,7 +1303,9 @@ def _split_params(
     As in Perl (ConfigHandler.pm:683-708), a param tied by a parent keyword
     or a force (priority >= INHERITANCE) goes in the second bucket, which
     only the ``full`` variant emits; ``tiny`` keeps only first-bucket params
-    at priority >= EXTERNAL_PARAM_FILE.
+    at priority >= EXTERNAL_PARAM_FILE. A module instance value is written
+    as its ``InstancePath`` (ConfigHandler.pm:787-790), any other under
+    ``Val`` with each instance inside it replaced by ``{"InstancePath": ...}``.
     """
     live: list[dict] = []
     immut: list[dict] = []
@@ -1132,7 +1315,12 @@ def _split_params(
         prio = int(p.get("priority", 0))
         if variant == "tiny" and not ext_param <= prio < inherited:
             continue
-        item: dict[str, Any] = {"Name": name, "Val": p.get("value")}
+        value = _instance_paths_in(p.get("value"))
+        item: dict[str, Any] = {"Name": name}
+        if isinstance(value, _InstanceRef):
+            item["InstancePath"] = value["InstancePath"]
+        else:
+            item["Val"] = value
         doc = p.get("doc")
         if doc:
             item["Doc"] = doc
@@ -1144,6 +1332,40 @@ def _split_params(
             continue
         live.append(item)
     return live, immut
+
+
+class _InstanceRef(dict):
+    """``{"InstancePath": path}`` standing for a module instance, told apart
+    from a user dict of the same shape."""
+
+
+def _instance_paths_in(value: Any) -> Any:
+    """``value`` with every module instance, at any depth of lists, tuples
+    and dicts, replaced by an :class:`_InstanceRef` (Perl
+    ``extract_param_stats``, ConfigHandler.pm:770-790). Containers are
+    copied, so the elaborated value is not modified."""
+    from genesispy.unique_module import instance_path
+
+    active: set[int] = set()
+
+    def walk(v: Any) -> Any:
+        path = instance_path(v)
+        if path is not None:
+            return _InstanceRef(InstancePath=path)
+        if not isinstance(v, (list, tuple, dict)):
+            return v
+        # A container inside itself is returned as is, for write_json to reject.
+        if id(v) in active:
+            return v
+        active.add(id(v))
+        if isinstance(v, dict):
+            out: Any = {k: walk(x) for k, x in v.items()}
+        else:
+            out = [walk(x) for x in v]
+        active.discard(id(v))
+        return out
+
+    return walk(value)
 
 
 def _synonym_stubs(inst: Any) -> list[dict]:

@@ -57,7 +57,7 @@ sub-language (no filter pipes, no ``is``-tests, no macros, no
 ``:``), and sentinel-close rules are identical to genesis flavour.
 Whitespace modifiers ``{%-``, ``-%}``, ``{{-``, ``-}}`` are accepted as
 a syntactic no-op (no whitespace stripping). All three forms may span
-multiple physical lines; tracebacks land on the opener line.
+multiple physical lines, and a traceback names the line of the failing code.
 
 Legacy extensions
 -----------------
@@ -70,10 +70,11 @@ from __future__ import annotations
 
 import json
 import os
-from typing import Iterable, List, Optional, Tuple
+import re
+from typing import Iterable, List, NamedTuple, Optional, Tuple
 
 from genesispy.reporting import ParseError
-from genesispy.extensions import DEFAULT_EXTENSION_MAP
+from genesispy.extensions import DEFAULT_EXTENSION_MAP, match_suffix
 
 
 __all__ = ["parse_vpy", "ParseError"]
@@ -128,24 +129,54 @@ def _strip_comment(code: str) -> str:
     return code[:cut].rstrip()
 
 
-def _bracket_delta(code: str) -> int:
-    """Opening minus closing brackets outside string literals (same naive
-    quote toggle as :func:`_strip_comment`). Positive means the statement
-    continues on the next ``//;`` line."""
-    depth = 0
-    in_s = False
-    in_d = False
-    for ch in _strip_comment(code):
-        if ch == "'" and not in_d:
-            in_s = not in_s
-        elif ch == '"' and not in_s:
-            in_d = not in_d
-        elif not in_s and not in_d:
-            if ch in "([{":
-                depth += 1
-            elif ch in ")]}":
-                depth -= 1
-    return depth
+class _OpenStatement(NamedTuple):
+    """Where a Python statement stands at the end of a physical line: unclosed brackets, the
+    quote of an unclosed string (None outside one), and a trailing backslash continuation."""
+    depth: int = 0
+    quote: Optional[str] = None
+    backslash: bool = False
+
+    def is_open(self) -> bool:
+        return self.depth > 0 or self.quote is not None or self.backslash
+
+
+def _scan_line(code: str, state: _OpenStatement) -> _OpenStatement:
+    """``state`` after one more physical line ``code`` of the statement. Brackets and quotes
+    inside a string or a ``#`` comment do not count. A one-quote string ends at the end of
+    its line unless a backslash continues it."""
+    depth, quote = state.depth, state.quote
+    backslash = False
+    i, n = 0, len(code)
+    while i < n:
+        ch = code[i]
+        if quote is not None:
+            if ch == "\\":
+                backslash = i + 1 == n
+                i += 2
+            elif code.startswith(quote, i):
+                i += len(quote)
+                quote = None
+            else:
+                i += 1
+            continue
+        if ch == "#":
+            break
+        if ch in "'\"":
+            quote = ch * 3 if code.startswith(ch * 3, i) else ch
+            i += len(quote)
+            continue
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth = max(0, depth - 1)
+        elif ch == "\\" and i + 1 == n:
+            backslash = True
+        i += 1
+    if quote is not None and len(quote) == 1:
+        if not backslash:
+            quote = None
+        backslash = False
+    return _OpenStatement(depth, quote, backslash)
 
 
 def _escape_plain(text: str) -> str:
@@ -262,13 +293,12 @@ def _check_extension(
         else frozenset(DEFAULT_EXTENSION_MAP.keys())
     )
     _, ext = os.path.splitext(path)
-    ext_lower = ext.lower()
-    if ext_lower in (".vp", ".svp"):
+    if ext.lower() in (".vp", ".svp"):
         raise ParseError(
             f"{path}: legacy Genesis2 extension '{ext}' is not supported. "
             f"Rename the file to '{ext}y' (genesispy uses .vpy/.svpy)."
         )
-    if ext_lower not in allowed_set:
+    if match_suffix(path, allowed_set) is None:
         expected = ", ".join(sorted(allowed_set)) or "<none>"
         raise ParseError(
             f"{path}: unsupported extension '{ext}'; expected {expected}."
@@ -328,10 +358,10 @@ def _parse_vpy_genesis(
     last_py_indent = 0
     # True if the most recent //; line ended in a colon (block opener).
     last_was_opener = False
-    # Unclosed brackets carried over from earlier //; lines: > 0 while a
-    # multi-line statement is still open, so its continuation lines must
-    # not move the emit indent, and the opener test waits for its last line.
-    open_brackets = 0
+    # The statement of earlier //; lines while it is still open: its continuation lines get
+    # no line directive and do not move the emit indent, and the opener test waits for its
+    # last line. Inside a string a line is copied as it stands.
+    open_stmt = _OpenStatement()
     stmt_indent = 0
 
     for idx, raw in enumerate(raw_lines):
@@ -353,35 +383,40 @@ def _parse_vpy_genesis(
             if content.startswith(" "):
                 content = content[1:]
 
-            out_lines.append(f"# line {lineno} {json.dumps(path)}")
-            if content.strip(" \t") == "":
-                # Bare ``//;`` (trailing whitespace allowed): blank line,
-                # indent state unchanged.
-                out_lines.append("")
-                continue
+            if open_stmt.quote is not None:
+                body = content
+                out_lines.append(body)
+            else:
+                if not open_stmt.is_open():
+                    out_lines.append(f"# line {lineno} {json.dumps(path)}")
+                if content.strip(" \t") == "":
+                    # Bare ``//;`` (trailing whitespace allowed): blank line,
+                    # indent state unchanged.
+                    out_lines.append("")
+                    continue
 
-            # Indent = leading spaces // 4. Tabs reject (would silently zero-collapse scope).
-            leading_ws = content[: len(content) - len(content.lstrip(" \t"))]
-            if "\t" in leading_ws:
-                raise ParseError(
-                    f"{path}:{lineno}: tab character in //; indent; "
-                    "use spaces (indent unit is 4 spaces)"
-                )
-            n_spaces = len(content) - len(content.lstrip(" "))
-            if n_spaces % 4 != 0:
-                raise ParseError(
-                    f"{path}:{lineno}: misaligned //; indent "
-                    f"({n_spaces} spaces); expected multiple of 4"
-                )
-            py_indent = n_spaces // 4
-            body = content[n_spaces:]  # Python source without leading indent
+                # Indent = leading spaces // 4. Tabs reject (would silently zero-collapse scope).
+                leading_ws = content[: len(content) - len(content.lstrip(" \t"))]
+                if "\t" in leading_ws:
+                    raise ParseError(
+                        f"{path}:{lineno}: tab character in //; indent; "
+                        "use spaces (indent unit is 4 spaces)"
+                    )
+                n_spaces = len(content) - len(content.lstrip(" "))
+                if n_spaces % 4 != 0:
+                    raise ParseError(
+                        f"{path}:{lineno}: misaligned //; indent "
+                        f"({n_spaces} spaces); expected multiple of 4"
+                    )
+                py_indent = n_spaces // 4
+                body = content[n_spaces:]  # Python source without leading indent
 
-            indent_str = "    " * py_indent
-            out_lines.append(f"{indent_str}{body}")
-            if open_brackets == 0:
-                stmt_indent = py_indent
-            open_brackets = max(0, open_brackets + _bracket_delta(body))
-            if open_brackets == 0:
+                indent_str = "    " * py_indent
+                out_lines.append(f"{indent_str}{body}")
+                if not open_stmt.is_open():
+                    stmt_indent = py_indent
+            open_stmt = _scan_line(body, open_stmt)
+            if not open_stmt.is_open():
                 last_was_opener = _is_block_opener(body)
                 last_py_indent = stmt_indent
                 emit_indent = last_py_indent + (1 if last_was_opener else 0)
@@ -435,7 +470,9 @@ def _scan_python_close(
     Returns the index of the first character of the close delimiter
     (``}}`` or ``%}``, possibly preceded by ``-``). String literals and
     bracket nesting (``( [ {``) are honoured so braces inside the
-    embedded Python don't false-close. Raises :class:`ParseError` on EOF.
+    embedded Python don't false-close. A ``#`` comment outside a string runs
+    to the end of its physical line or to the close delimiter, whichever comes
+    first. Raises :class:`ParseError` on EOF.
     """
     i = start
     n = len(source)
@@ -469,6 +506,14 @@ def _scan_python_close(
             in_str = ch
             i += 1
             continue
+        if ch == "#":
+            while i < n and source[i] != "\n":
+                if source.startswith(close_a, i) or (
+                    source[i] == "-" and source.startswith(close_a, i + 1)
+                ):
+                    return i
+                i += 1
+            continue
         # At depth 0, a close delimiter (optionally preceded by '-') wins
         # over the brace-decrement that '}' or '%' would trigger.
         if depth == 0:
@@ -490,12 +535,53 @@ def _scan_python_close(
             i += 1
             continue
         i += 1
-    raise ParseError(
-        f"{path}:{lineno}: unterminated {{{close_a[0]} ... {close_a}}}"
-    )
+    opener = "{%" if close_a == "%}" else "{{"
+    raise ParseError(f"{path}:{lineno}: unterminated {opener} ... {close_a}")
 
 
 _J2_END_KEYWORDS = frozenset({"endfor", "endif", "endwhile"})
+# A comment that closes the innermost open block of its kind when one is open, and is a plain
+# comment otherwise: `# endtry`, `# end try`, `# end if` and so on. `# endif` is a keyword close.
+_J2_END_COMMENT = re.compile(r"#\s*end\s*(try|with|def|class|if|for|while)\s*")
+_J2_CONTINUATIONS = {"else": "if", "elif": "if", "except": "try", "finally": "try"}
+
+
+_J2_BLOCK_KEYWORDS = frozenset({
+    "if", "elif", "else", "for", "while", "try", "except", "finally", "with", "def", "class",
+    "match", "case",
+})
+# Kind of a block whose opening statement was not found: a close matches it only on top.
+_J2_ANY = "any"
+
+
+def _j2_opener_kind(lines: List[str], n_spaces: int) -> str:
+    """The block kind a directive opens: the keyword, `async` dropped, of its last line at
+    `n_spaces` columns that starts with a block keyword, else :data:`_J2_ANY`. When that
+    keyword is a continuation, the nearest earlier opener at `n_spaces` in the directive gives
+    the kind, and the continuation is returned only when there is none."""
+    found = _J2_ANY
+    for ln in reversed(lines):
+        if len(ln) - len(ln.lstrip(" ")) != n_spaces:
+            continue
+        m = re.match(r"(?:async\s+)?([A-Za-z_]\w*)", ln[n_spaces:])
+        if not (m and m.group(1) in _J2_BLOCK_KEYWORDS):
+            continue
+        if m.group(1) not in _J2_CONTINUATIONS:
+            return m.group(1)
+        if found == _J2_ANY:
+            found = m.group(1)
+    return found
+
+
+def _j2_match(stack: List[Tuple[int, str]], kind: str) -> Optional[int]:
+    """Index of the innermost stack entry of block kind `kind`, or of the top entry when its
+    kind is :data:`_J2_ANY`, or None."""
+    if stack and stack[-1][1] == _J2_ANY:
+        return len(stack) - 1
+    for idx in range(len(stack) - 1, -1, -1):
+        if stack[idx][1] == kind:
+            return idx
+    return None
 
 
 def _parse_vpy_j2(path: str, source: str) -> List[str]:
@@ -505,11 +591,18 @@ def _parse_vpy_j2(path: str, source: str) -> List[str]:
     emit_indent = 0
     last_py_indent = 0
     last_was_opener = False
-    # Stack of py_indent levels for blocks opened by directives ending in
-    # `:`. Both close forms pop this stack: bare keyword (`{% endfor %}`)
-    # and sentinel-comment (`{% # endfor %}`). Mismatch with an empty
-    # stack raises "without matching opener" in either form.
-    block_stack: List[int] = []
+    # (py_indent, kind) of each block opened by a directive ending in `:`.
+    # A statement at indent k ends the blocks at k or deeper, as a lower-
+    # indent `//;` line does in genesis mode. A close ignores its own indent
+    # and pops through to the innermost block of its kind, so an entry left
+    # by a block closed some other way cannot capture it. A plain comment
+    # leaves the stack alone.
+    block_stack: List[Tuple[int, str]] = []
+    # A directive that ends inside an open statement (a trailing backslash, or a comment that
+    # ends the directive inside brackets) continues it in the next directive, which takes the
+    # indent of the statement's first directive.
+    open_stmt = _OpenStatement()
+    j2_stmt_indent = 0
 
     n = len(source)
     i = 0
@@ -654,7 +747,11 @@ def _parse_vpy_j2(path: str, source: str) -> List[str]:
                         f"{path}:{opener_line}: '{{% {stripped_inner} %}}' "
                         "without matching opener"
                     )
-                popped = block_stack.pop()
+                # With no block of its kind open, the close pops the top entry.
+                match = _j2_match(block_stack, end_kw[3:])
+                if match is not None:
+                    del block_stack[match + 1:]
+                popped = block_stack.pop()[0]
                 out_lines.append(f"# line {opener_line} {json.dumps(path)}")
                 out_lines.append(f'{"    " * popped}# {end_kw}')
                 last_py_indent = popped
@@ -663,32 +760,54 @@ def _parse_vpy_j2(path: str, source: str) -> List[str]:
                 continue
             # Indent / opener handling on the joined inner content.
             inner_lines = inner.split("\n")
-            first_line = inner_lines[0]
+            # Indent and keyword come from the first non-blank line; blank lines before it are
+            # written as blank lines.
+            lead = next((k for k, ln in enumerate(inner_lines) if ln.strip()), 0)
+            first_line = inner_lines[lead]
             leading_ws = first_line[: len(first_line) - len(first_line.lstrip(" \t"))]
             if "\t" in leading_ws:
                 raise ParseError(
-                    f"{path}:{opener_line}: tab character in {{% %}} indent; "
+                    f"{path}:{opener_line + lead}: tab character in {{% %}} indent; "
                     "use spaces (indent unit is 4 spaces)"
                 )
             n_spaces = len(first_line) - len(first_line.lstrip(" "))
             if n_spaces % 4 != 0:
                 raise ParseError(
-                    f"{path}:{opener_line}: misaligned {{% %}} indent "
+                    f"{path}:{opener_line + lead}: misaligned {{% %}} indent "
                     f"({n_spaces} spaces); expected multiple of 4"
                 )
             py_indent = n_spaces // 4
             body_first = first_line[n_spaces:]
+            is_comment = all(ln.strip().startswith("#") for ln in inner_lines if ln.strip())
+            end_comment = _J2_END_COMMENT.fullmatch(stripped_inner) if is_comment else None
+            match = _j2_match(block_stack, end_comment.group(1)) if end_comment else None
+            if match is not None:
+                py_indent = block_stack[match][0]
+                del block_stack[match:]
+                out_lines.append(f"# line {opener_line} {json.dumps(path)}")
+                out_lines.append(f'{"    " * py_indent}{stripped_inner}')
+                last_py_indent = py_indent
+                last_was_opener = False
+                emit_indent = last_py_indent
+                continue
             indent_str = "    " * py_indent
-            out_lines.append(f"# line {opener_line} {json.dumps(path)}")
-            if body_first == "" and len(inner_lines) == 1:
-                # Bare `{% %}` (or `{%  %}` etc.): blank line, indent state unchanged.
-                out_lines.append("")
+            if open_stmt.is_open():
+                py_indent = j2_stmt_indent
             else:
-                # First inner line gets the computed indent prefix.
+                j2_stmt_indent = py_indent
+                out_lines.append(f"# line {opener_line} {json.dumps(path)}")
+            for ln in inner_lines:
+                open_stmt = _scan_line(ln, open_stmt)
+            if not inner.strip():
+                # Bare `{% %}`, on one line or several: blank lines, indent state unchanged.
+                out_lines.extend("" for _ in inner_lines)
+            else:
+                out_lines.extend("" for _ in inner_lines[:lead])
+                # First non-blank line gets the computed indent prefix.
                 out_lines.append(f"{indent_str}{body_first}")
                 # Subsequent inner lines: append verbatim (Python's own
                 # indentation rules govern the multi-line statement).
-                for extra in inner_lines[1:]:
+                for extra in inner_lines[lead + 1:]:
                     out_lines.append(extra)
                 # Block-opener detection runs on the LAST non-blank inner line.
                 last_nonblank = ""
@@ -699,15 +818,19 @@ def _parse_vpy_j2(path: str, source: str) -> List[str]:
                 last_was_opener = _is_block_opener(last_nonblank.lstrip(" \t"))
                 last_py_indent = py_indent
                 emit_indent = last_py_indent + (1 if last_was_opener else 0)
-                # Track open blocks for bare-keyword close. Push only when
-                # this directive deepens the block stack; midblock
-                # continuations (`else:`, `elif x:`, `except ...:`,
-                # `finally:`) reuse the indent of the existing top-of-
-                # stack opener and must not push a new entry.
-                if last_was_opener and (
-                    not block_stack or py_indent > block_stack[-1]
-                ):
-                    block_stack.append(py_indent)
+                if not is_comment:
+                    kind = _j2_opener_kind(inner_lines[lead:], n_spaces)
+                    if kind in _J2_CONTINUATIONS:
+                        while block_stack and block_stack[-1][0] > py_indent:
+                            block_stack.pop()
+                        if block_stack and block_stack[-1][0] == py_indent:
+                            kind = block_stack[-1][1]
+                        else:
+                            kind = _J2_CONTINUATIONS[kind]
+                    while block_stack and block_stack[-1][0] >= py_indent:
+                        block_stack.pop()
+                    if last_was_opener:
+                        block_stack.append((py_indent, kind))
             continue
 
         # `{{` or `{{-` → expression.

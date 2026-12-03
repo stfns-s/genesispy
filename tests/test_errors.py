@@ -58,8 +58,7 @@ def test_error_fatal_raises(capsys):
     with pytest.raises(GenesisPyError):
         error("kaboom")
     captured = capsys.readouterr()
-    assert "kaboom" in captured.err
-    assert "error:" in captured.err
+    assert captured.err == ""
 
 
 def test_error_non_fatal_prints(capsys):
@@ -87,30 +86,11 @@ def test_error_dispatches_subclass_for_code(capsys):
     assert ei.value.msg == "oops"
 
 
-# Doc-review E4 -- reporting.error() already writes to stderr before raising,
-# so a top-level handler must not print the same message a second time.
-def test_error_marks_raised_instance_reported():
-    """The instance error() raises carries reported=True."""
-    with pytest.raises(GenesisPyError) as ei:
-        error("boom")
-    assert ei.value.reported is True
-
-
-def test_directly_raised_error_is_not_marked_reported():
-    """An exception built at a `raise` site was never printed, so reported stays False."""
-    assert GenesisPyError("boom").reported is False
-    assert ParseError("boom").reported is False
-
-
 def test_manager_execute_reports_a_vpy_error_once(tmp_path, capsys, monkeypatch):
     """A .vpy body calling error() must produce exactly one `error:` line.
 
-    Regression: reporting.error() writes the message to stderr and then
-    raises; Manager.execute's handler called error(..., fatal=False) on the
-    way out, printing the same text a second time. Elaboration is the path
-    that reaches the handler with an already-reported exception -- most
-    engine-side failures (e.g. Manager.find_file) `raise` directly and are
-    still the handler's job to print.
+    A fatal reporting.error() raises without printing. Manager.execute's
+    handler prints the message once with error(..., fatal=False).
     """
     from genesispy import cli
     from genesispy.manager import Manager
@@ -129,7 +109,7 @@ def test_manager_execute_reports_a_vpy_error_once(tmp_path, capsys, monkeypatch)
 
 
 def test_manager_execute_still_reports_unreported_errors(tmp_path, capsys, monkeypatch):
-    """An exception raised directly (reported=False) is still printed once."""
+    """An exception the engine raises directly is printed once by the handler."""
     from genesispy import cli
     from genesispy.manager import Manager
 

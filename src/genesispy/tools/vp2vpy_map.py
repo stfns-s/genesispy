@@ -136,10 +136,9 @@ POSIX_MAP: dict[str, str] = {
 API_TABLE: dict[str, str] = {
     # Parameter / config.
     "Parameter":       "parameter",
-    # Perl ``define_param`` registers AND returns the resolved value.
-    # genesispy's ``define_param()`` only registers (returns None);
-    # the equivalent value-returning entry-point is ``parameter()``.
-    # Map to that so ``my $x = define_param(...)`` keeps its Perl semantics.
+    # Perl ``define_param`` registers AND returns the resolved value, as
+    # genesispy's ``define_param()`` and ``parameter()`` both do.
+    # Map to ``parameter()`` so ``my $x = define_param(...)`` keeps its Perl semantics.
     "DefineParameter": "parameter",
     "ParamRange":      "param_range",
     # Instantiation.

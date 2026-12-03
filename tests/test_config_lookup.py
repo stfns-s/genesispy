@@ -139,7 +139,9 @@ def test_cfg_scoped_overrides_produce_distinct_unique_modules(tmp_path: Path) ->
 # --- B3: the writer's ``Val`` key is accepted on input ------------------------------
 
 def test_val_key_is_accepted(tmp_path: Path) -> None:
-    ch = _cfg_handler(tmp_path, {"HierarchyTop": {"Parameters": [{"Name": "W", "Val": 9}]}})
+    ch = _cfg_handler(
+        tmp_path, {"HierarchyTop": {"InstanceName": "top", "Parameters": [{"Name": "W", "Val": 9}]}}
+    )
     assert ch.get_param_val("W") == 9
 
 

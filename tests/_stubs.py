@@ -10,6 +10,7 @@ import types
 from typing import Any, Dict, Optional
 
 from genesispy.reporting import ConfigError
+from genesispy.run_config import RunConfig
 
 
 class StubConfigHandler:
@@ -42,9 +43,16 @@ class StubConfigHandler:
     def get_configuration_with_priority(
         self, name: str, *, instance_path: Any = None
     ) -> tuple:
+        if instance_path is not None:
+            entry = self._path_addressed_values().get((tuple(instance_path), name))
+            if entry is not None:
+                return (entry["value"], entry.get("priority", 30))  # Priority.CMD_LINE
         if name in self._values:
             return (self._values[name], 10)  # Priority.EXTERNAL_CONFIG
         return (None, None)
+
+    def peek_configuration(self, name: str, *, instance_path: Any) -> tuple:
+        return self.get_configuration_with_priority(name, instance_path=instance_path)
 
     def exists_configuration(
         self, name: str, *, instance_path: Any = None
@@ -63,15 +71,27 @@ class StubConfigHandler:
     def cmdln_scoped_db_snapshot(self) -> Dict[tuple, dict]:
         return {}
 
-    def scoped_db_snapshot(self) -> Dict[tuple, dict]:
+    def _path_addressed_values(self) -> Dict[tuple, dict]:
+        """The stub's only path-addressed store is the scoped command line."""
         return self.cmdln_scoped_db_snapshot()
+
+    def scoped_entries_below(self, instance_path: tuple) -> list:
+        n = len(instance_path)
+        return [
+            (path[n:], name, entry["value"])
+            for (path, name), entry in self._path_addressed_values().items()
+            if path[:n] == instance_path
+        ]
 
     def scoped_overrides_for(self, instance_path: tuple) -> Dict[str, Any]:
         return {
             name: entry["value"]
-            for (path, name), entry in self.scoped_db_snapshot().items()
+            for (path, name), entry in self._path_addressed_values().items()
             if path == instance_path
         }
+
+    def mirror_reads(self, src_path: tuple, dst_path: tuple) -> None:
+        pass
 
     def report_unused(self) -> list:
         return []
@@ -103,12 +123,16 @@ class StubManager:
         self.raw_dir: str = ""
         self.synth_dir: str = ""
         self.verif_dir: str = ""
-        from genesispy.extensions import DEFAULT_EXTENSION_MAP
-        self.extension_map: Dict[str, str] = dict(
-            extension_map if extension_map is not None else DEFAULT_EXTENSION_MAP
-        )
+        from genesispy.extensions import ExtensionRegistry
+        self.extensions = ExtensionRegistry.from_specs([])
+        if extension_map is not None:
+            self.extensions.map.clear()
+            self.extensions._meta.clear()
+            for in_ext, out_ext in extension_map.items():
+                self.extensions.register(in_ext, out_ext)
+        self.extension_map: Dict[str, str] = self.extensions.map
         # Required by ConfigHandler/UniqueModule/output_writer consumers.
-        self.args = types.SimpleNamespace(parameter=[], unq_style=None)
+        self.args = RunConfig()
         self.no_module_cache: bool = False
         self.out_type: str = "both"
         self.gen_raw: bool = False
@@ -119,7 +143,7 @@ class StubManager:
         self.syntax: str = "genesis"
         self.source_comment: str = "//"
         self.output_comment: str = "//"
-        self.param_footer: bool = False
+        self.param_footer: bool = True
 
     def find_file(self, name: str, paths=None) -> str:  # pragma: no cover
         raise FileNotFoundError(name)
@@ -133,12 +157,14 @@ class StubManager:
 
 
 def args_namespace(
-    parameter=None, unq_style: Optional[str] = None, params_global: bool = False
+    parameter=None, unq_style: str = "numeric", params_global: bool = False
 ) -> types.SimpleNamespace:
-    """Return a ``SimpleNamespace(args=SimpleNamespace(...))`` shim suitable
+    """Return a ``SimpleNamespace(args=RunConfig(...))`` shim suitable
     as the ``manager`` argument to :class:`genesispy.config_handler.ConfigHandler`."""
-    args = types.SimpleNamespace(
-        parameter=list(parameter or []), unq_style=unq_style, params_global=params_global
+    args = RunConfig(
+        parameter=list(parameter or []),
+        unq_style=unq_style,
+        params_global=params_global,
     )
     return types.SimpleNamespace(args=args)
 

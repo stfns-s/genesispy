@@ -14,50 +14,15 @@ Code). Install each per its own README.
 
 ## Install
 
-### From PyPI
-
 ```sh
 pip install genesispy
 ```
 
 Installs the `genesispy`, `gvpy`, `genesispy-vp2vpy`, `genesispy-xml2json`,
-`genesispy-json2xml` and `genesispy-jinja2j2` commands. There are no
-mandatory dependencies; three optional extras:
-
-```sh
-pip install 'genesispy[xml]'        # lxml: pretty-printed genesispy-json2xml
-pip install 'genesispy[color]'      # colorama: coloured diagnostics
-pip install 'genesispy[import-j2]'  # jinja2: required by genesispy-jinja2j2
-```
-
-### From a checkout, with pip
-
-```sh
-pip install -e .
-# or
-pip install --target /path/to/install-dir .
-```
-
-### For developers: from a checkout, without pip -- use `bin/` launchers
-
-The repo ships shell launchers in `bin/` (`bin/genesispy`, `bin/gvpy`)
-that set `PYTHONPATH` to the sibling `src/` and exec
-`python3 -m genesispy.cli`. No build step, no pip -- just run from a
-checkout:
-
-```sh
-./bin/genesispy --input top.vpy --top top --json-cfg config.json
-```
-
-To "install" to a destination, copy `bin/` and `src/` together (the
-launchers resolve `src/` as `../src` relative to their own directory):
-
-```sh
-DEST=/path/to/install-dir
-mkdir -p "$DEST"
-cp -a bin src "$DEST/"
-export PATH="$DEST/bin:$PATH"
-```
+`genesispy-json2xml` and `genesispy-jinja2j2` commands. Section 2 of the
+[user guide](https://github.com/stfns-s/genesispy/blob/main/doc/user-guide.md)
+([local](./doc/user-guide.md#2-installing-genesispy)) covers the Python version, the optional
+extras, `pip install` from a checkout, and the `bin/` launchers that run a checkout without pip.
 
 ## Tests
 

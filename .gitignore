@@ -32,6 +32,7 @@ htmlcov/
 
 # Test byproducts
 genesis_raw/
+genesis_raw.j2/
 genesis_synth/
 genesis_synth_ex*/
 genesis_synth.j2/
@@ -76,5 +77,6 @@ obj_dir/
 # `make sim DUMP=1` (dsp)
 dump.vcd
 genesispy.log
+genesispy.j2.log
 # dsp scratch area (its build/ and genesis_raw/ are covered above).
 demos/dsp/tmp/

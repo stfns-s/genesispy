@@ -391,7 +391,7 @@ def test_write_clean_script_dedups_overlapping_dirs(tmp_path):
     m.verif_dir = shared
     output_writer.write_clean_script(m)
     body = (tmp_path / "genesispy_clean.sh").read_text()
-    assert body.count(f"rm -rf {shared}") <= 1, (
+    assert body.count(f"rm -rf -- {shared}") <= 1, (
         f"duplicate rm -rf for {shared!r} in clean script:\n{body}"
     )
 

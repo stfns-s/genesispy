@@ -28,11 +28,21 @@ from typing import Any, Iterable
 
 from genesispy import __version__, cache, user_config
 from genesispy import reporting
-from genesispy.cli_common import _add_deprecated_alias, _comment_arg, _output_comment_arg
+from genesispy.cli_common import (
+    PARAM_FOOTER_NOTE,
+    _add_deprecated_alias,
+    _comment_arg,
+    _DeprecatedNoopAction,
+    _output_comment_arg,
+)
 from genesispy.config_handler import ConfigHandler
-from genesispy.manager import find_file, resolve_cfg_path
+from genesispy.manager import absolute_path, find_file, resolve_cfg_path
+from genesispy.output_writer import _write_if_changed
+from genesispy.run_config import fill_missing
 from genesispy.reporting import ConfigError, GenesisPyError, ParameterError
-from genesispy.extensions import build_extension_map, parse_extension_spec
+from genesispy.extensions import (
+    DEFAULT_EXTENSION_MAP, ExtensionRegistry, match_suffix, parse_extension_spec,
+)
 from genesispy.template import emitter
 from genesispy.template.aliases import MODULE_GLOBALS_SOURCE, alias_prelude_source
 from genesispy.template.parser import parse_vpy
@@ -64,8 +74,7 @@ class _GvpyManager:
     ) -> None:
         # Patch attrs consumed by ConfigHandler/UniqueModule/output_writer
         # that gvpy's narrower argparse doesn't define.
-        if not hasattr(args, "unq_style"):
-            args.unq_style = None
+        fill_missing(args)
         # gvpy's -p is flat by design, so a bare NAME=VALUE is always accepted.
         args.params_global = True
         self.args = args
@@ -80,14 +89,13 @@ class _GvpyManager:
         self.raw_dir = ""
         self.synth_dir = ""
         self.verif_dir = ""
-        self.extension_map = build_extension_map(
-            getattr(args, "extensions", []) or []
-        )
-        self.syntax = "j2" if getattr(args, "j2", False) else "genesis"
-        self.source_comment = getattr(args, "source_comment", "//")
-        oc = getattr(args, "output_comment", None)
+        self.extensions = ExtensionRegistry.from_specs(args.extensions)
+        self.extension_map = self.extensions.map
+        self.syntax = "j2" if args.j2 else "genesis"
+        self.source_comment = args.source_comment
+        oc = args.output_comment
         self.output_comment = oc if oc is not None else self.source_comment
-        self.param_footer = bool(getattr(args, "param_footer", False))
+        self.param_footer = bool(args.param_footer)
         self.no_module_cache = False
         self.out_type = "both"
         self.gen_raw = False
@@ -187,6 +195,13 @@ def _build_class_from_vpy(
         raise ValueError(
             f"_build_class_from_vpy: {name!r} is not a valid Python identifier"
         )
+    known = [*(DEFAULT_EXTENSION_MAP if extension_map is None else extension_map), ".gvpy"]
+    ext = (match_suffix(path, known) or os.path.splitext(path)[1]).lower()
+    # ``.gvpy`` is gvpy's canonical input alias and is never present in
+    # ``extension_map`` (the user configures ``.vpy``); resolve it to
+    # whatever ``.vpy`` maps to so a ``--extension .vpy=.sv`` run emits
+    # consistent suffixes and comments across mixed ``.vpy`` / ``.gvpy`` inputs.
+    lookup_ext = ".vpy" if ext == ".gvpy" else ext
     # Allowed input extensions: keys of the configured map, plus the gvpy
     # ``.gvpy`` alias so resolve_module_class fallbacks still parse.
     if extension_map is None:
@@ -194,18 +209,9 @@ def _build_class_from_vpy(
         out_suffix = ".v"
     else:
         allowed = frozenset(list(extension_map.keys()) + [".gvpy"])
-        ext = os.path.splitext(path)[1].lower()
-        # ``.gvpy`` is gvpy's canonical input alias and is never present in
-        # ``extension_map`` (the user configures ``.vpy``); resolve it to
-        # whatever ``.vpy`` maps to so a ``--extension .vpy=.sv`` run emits
-        # consistent suffixes across mixed ``.vpy`` / ``.gvpy`` inputs.
-        lookup_ext = ".vpy" if ext == ".gvpy" else ext
         out_suffix = extension_map.get(lookup_ext, ".v")
     body = parse_vpy(path, allowed, syntax=syntax, comment=comment)
-    indent = "        "
-    indented = "\n".join(
-        (indent + ln) if ln.strip() else ln for ln in body.splitlines()
-    )
+    indented = emitter._indent_body(body)
     src = (
         "from genesispy.template.runtime import UniqueModule, UserMixin, StrCallable\n"
         "from genesispy.gvpy_cli import pp\n"
@@ -213,6 +219,7 @@ def _build_class_from_vpy(
         + MODULE_GLOBALS_SOURCE
         + f"class {name}(UniqueModule, UserMixin):\n"
         f"    _OUTPUT_SUFFIX = {out_suffix!r}\n"
+        f"    _INPUT_EXT = {lookup_ext!r}\n"
         "    def execute(self):\n"
         "        super().execute()\n"
         + alias_prelude_source(indent="        ")
@@ -220,9 +227,9 @@ def _build_class_from_vpy(
     src += indented
     if not src.endswith("\n"):
         src += "\n"
-    # Shared with template/emitter._FOOTER: the same execute() tail, minus the
-    # _flush_outfile() call (gvpy reads _outfile_handle directly).
-    src += emitter.CLASS_BODY_TAIL
+    # The final flush gives child modules a complete cache entry; the top
+    # module's stdout comes from _outfile_handle and is unaffected.
+    src += emitter._FOOTER
     ns: dict[str, Any] = {"__name__": f"_gvpy_{name}"}
     # Line map keyed by `path` so remap_traceback rewrites synthetic frames.
     from genesispy.template import runtime as _rt
@@ -295,6 +302,7 @@ def _flatten_csv(values: Iterable[str]) -> list[str]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    reporting.fix_console()
     # Fixed rather than derived from sys.argv[0]: the bin/gvpy launcher runs
     # `python -m genesispy.gvpy_cli`, which would otherwise name the program
     # "gvpy_cli.py" in --help and in every deprecation/error message.
@@ -375,20 +383,26 @@ def main(argv: list[str] | None = None) -> int:
         type=_output_comment_arg,
         metavar="PREFIX | OPEN,CLOSE",
         help=(
-            "Comment style for emitted output comments (banner and the "
-            "--stdout 'genesispy:' separator): line prefix or 'OPEN,CLOSE' "
-            "block. Defaults to --source-comment."
+            "Comment style for emitted output comments (banner and parameter "
+            "footer): line prefix or 'OPEN,CLOSE' block. Defaults to "
+            "--source-comment."
+        ),
+    )
+    parser.add_argument(
+        "--no-param-footer",
+        dest="param_footer",
+        action="store_false",
+        default=True,
+        help=(
+            "Do not append the comment block after the generated module that "
+            "lists every resolved parameter with its value and source."
         ),
     )
     parser.add_argument(
         "--param-footer",
-        dest="param_footer",
-        action="store_true",
-        default=False,
-        help=(
-            "Append a comment block after the generated module listing every "
-            "resolved parameter with its value and the source it came from."
-        ),
+        action=_DeprecatedNoopAction,
+        note=PARAM_FOOTER_NOTE,
+        prog=PROG,
     )
     parser.add_argument(
         "--extension",
@@ -396,10 +410,12 @@ def main(argv: list[str] | None = None) -> int:
         action="append",
         default=[],
         type=parse_extension_spec,
-        metavar="EXT_IN=EXT_OUT",
+        metavar="EXT_IN=EXT_OUT[:nolist][:comment=PREFIX]",
         help=(
             "Pair an input template extension with its emitted-Verilog "
-            "extension (may be repeated). Defaults: .vpy=.v, .svpy=.sv."
+            "extension (may be repeated). Defaults: .vpy=.v, .svpy=.sv. "
+            "Suffix ':nolist' is accepted and has no effect, since gvpy "
+            "writes no file list. ':comment=PREFIX' sets its line-comment prefix."
         ),
     )
     parser.add_argument(
@@ -438,39 +454,51 @@ def main(argv: list[str] | None = None) -> int:
     # ConfigHandler validates --parameter specs and loads --defaults, raising
     # ParameterError / ConfigError; catch and re-emit with the gvpy prefix.
     cache.clear_all()
-    try:
-        mgr = _GvpyManager(args, incdirs, libdirs)
-    except (ParameterError, ConfigError) as exc:
-        reporting.error(f"{PROG}: {exc}", fatal=False)
-        return 2
-    # ConfigHandler.__init__ has already ingested args.parameter into
-    # _cmdln_db / _cmdln_scoped_db; no further seeding required.
-
-    if not args.files:
-        reporting.error(f"{PROG}: no input files", fatal=False)
-        return 2
-
-    from genesispy.template.runtime import remap_traceback
-
-    rc = 0
-    for fname in args.files:
+    with cache.run_active():
         try:
-            _process(fname, mgr, args)
-        except Exception as exc:  # noqa: BLE001 -- report and remap any user-code failure
-            reporting.error(
-                f"{PROG}: error processing {fname}: {exc}", fatal=False
-            )
-            sys.stderr.write(remap_traceback(exc))
-            rc = 1
-    return rc
+            mgr = _GvpyManager(args, incdirs, libdirs)
+        except (ParameterError, ConfigError) as exc:
+            reporting.error(f"{PROG}: {exc}", fatal=False)
+            return 2
+        except (GenesisPyError, ValueError) as exc:
+            # ValueError: the extension registry's conflict, reported as genesispy reports it.
+            reporting.error(f"{PROG}: {exc}", fatal=False)
+            return 1
+        # ConfigHandler.__init__ has already ingested args.parameter into
+        # _cmdln_db / _cmdln_scoped_db; no further seeding required.
+
+        if not args.files:
+            reporting.error(f"{PROG}: no input files", fatal=False)
+            return 2
+
+        from genesispy.template.runtime import remap_traceback
+
+        rc = 0
+        for fname in args.files:
+            try:
+                _process(fname, mgr, args)
+            except GenesisPyError as exc:
+                reporting.error(
+                    f"{PROG}: error processing {fname}: {exc}", fatal=False
+                )
+                rc = 1
+            except Exception as exc:  # noqa: BLE001 -- report and remap any user-code failure
+                reporting.error(
+                    f"{PROG}: error processing {fname}: {exc}", fatal=False
+                )
+                sys.stderr.write(remap_traceback(exc))
+                rc = 1
+        return rc
 
 
 def _process(
     fname: str, mgr: _GvpyManager, args: argparse.Namespace
 ) -> None:
-    path = mgr.find_file(fname) if not os.path.isabs(fname) else fname
-    stem = _stem(path, extra=mgr.extension_map.keys())
-    name = args.mname or stem
+    # A path that exists as given wins over a same-named file on the include path.
+    path = absolute_path(fname) if os.path.exists(fname) else mgr.find_file(fname)
+    name = args.mname or emitter.module_name_from_path(
+        path, match_suffix(path, [*mgr.extension_map, ".gvpy"])
+    )
 
     cls = _build_class_from_vpy(
         name, path, mgr.extension_map,
@@ -502,20 +530,19 @@ def _process(
     finally:
         cache.ELABORATING = False
 
+    _write_side_files(inst)
     out = inst._outfile_handle.getvalue() if inst._outfile_handle else ""
     sys.stdout.write(out)
 
 
-def _stem(path: str, extra: Iterable[str] = ()) -> str:
-    base = os.path.basename(path)
-    # gvpy's own extensions are stripped unconditionally. ``extra`` is used by
-    # callers that know about user-registered extensions (an extension_map).
-    # The Perl-era .vp/.gvp/.svp are not listed: parse_vpy rejects them.
-    candidates = list(extra) + [".vpy", ".gvpy", ".svpy"]
-    for ext in candidates:
-        if base.endswith(ext):
-            return base[: -len(ext)]
-    return base
+def _write_side_files(top: UniqueModule) -> None:
+    """Write the tree's side files to the current directory, once per name."""
+    written: set = set()
+    for inst, _ in top.get_prod_list_insts(None):
+        for name in inst._side_files:
+            if name in cache.SIDE_FILES and name not in written:
+                written.add(name)
+                _write_if_changed(name, cache.OUTFILE_CONTENT_CACHE[name])
 
 
 if __name__ == "__main__":

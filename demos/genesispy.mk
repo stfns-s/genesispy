@@ -68,13 +68,18 @@ VLOG_VF        ?= genesis_vlog.vf
 # Jinja2-flavour twin sources (opt-in via `make gen-j2`). genesis_src.j2/
 # carries the same INPUTS rewritten with {% %}/{{ }}/{# #} delimiters;
 # outputs land in a parallel genesis_synth.j2/ tree so the default genesis
-# flow is untouched.
+# flow is untouched. The generated Python modules get their own directory too:
+# the generator imports them back, so under make -j a shared one would let one
+# flavour's run elaborate the other's modules.
 SRCDIR_J2      ?= genesis_src.j2
 OUTPUTDIR_J2   ?= genesis_synth.j2
+RAWDIR_J2      := genesis_raw.j2
 SRC_FILES_J2   := $(addprefix $(SRCDIR_J2)/,$(INPUTS))
 DEPEND_J2      := $(OUTPUTDIR_J2)/$(TOP).depend
 CLEAN_SH_J2    := $(OUTPUTDIR_J2)/genesispy_clean.sh
 VLOG_VF_J2     ?= genesis_vlog.j2.vf
+# Each run removes the log it is given, so a shared one would lose one flavour's messages.
+LOG_J2         ?= genesispy.j2.log
 
 # Full command lines as variables so the recipe and stamp cannot drift.
 # Note: a double-quote inside EXTRA_FLAGS would break the printf quoting below.
@@ -82,8 +87,8 @@ GEN_CMD    := $(GENESISPY) $(GEN_INPUT_FLAGS) --top $(TOP) $(CONFIG_FLAG) \
 	    --src-path genesis_src --out-dir $(OUTPUTDIR) \
 	    --vf-out $(VLOG_VF) $(EXTRA_FLAGS)
 GEN_CMD_J2 := $(GENESISPY) --j2 $(GEN_INPUT_FLAGS) --top $(TOP) $(CONFIG_FLAG) \
-	    --src-path $(SRCDIR_J2) --out-dir $(OUTPUTDIR_J2) \
-	    --vf-out $(VLOG_VF_J2) $(EXTRA_FLAGS)
+	    --src-path $(SRCDIR_J2) --out-dir $(OUTPUTDIR_J2) --raw-dir $(RAWDIR_J2) \
+	    --vf-out $(VLOG_VF_J2) --log $(LOG_J2) $(EXTRA_FLAGS)
 
 # Stamp files record the last command line used; rewritten only when content
 # changes. A changed command line also removes the product, and both happen
@@ -143,7 +148,7 @@ $(VLOG_VF_J2): $(SRC_FILES_J2) $(CONFIG_DEP) $(FLAGSTAMP_J2)
 
 cleangen:
 	rm -rf $(RAWDIR) $(OUTPUTDIR) genesis_verif
-	rm -rf $(OUTPUTDIR_J2)
+	rm -rf $(RAWDIR_J2) $(OUTPUTDIR_J2)
 	rm -f $(DEPEND) $(CLEAN_SH) $(VLOG_VF) $(FLAGSTAMP)
 	rm -f $(DEPEND_J2) $(CLEAN_SH_J2) $(VLOG_VF_J2) $(FLAGSTAMP_J2)
 
@@ -160,9 +165,10 @@ cleansim:
 
 clean: cleangen cleansim
 
+# The j2 modules are compiled when a gen-j2 run has left them.
 pylint: gen
 	@echo "Compiling generated Python modules..."
-	$(PYTHON) -m py_compile $(RAWDIR)/*.py
+	$(PYTHON) -m py_compile $(RAWDIR)/*.py $$(find $(RAWDIR_J2) -name '*.py' 2>/dev/null)
 
 lint: pylint vlint
 

@@ -26,7 +26,7 @@ from ._stubs import StubManager
 
 
 def test_self_error_raises_with_module_prefix(capsys) -> None:
-    """self.error(msg) raises GenesisPyError; stderr carries module prefix."""
+    """self.error(msg) raises GenesisPyError with the module prefix and prints nothing."""
     class _Mod(UniqueModule):
         pass
 
@@ -36,10 +36,7 @@ def test_self_error_raises_with_module_prefix(capsys) -> None:
     msg = str(excinfo.value)
     assert "_Mod" in msg
     assert "user-facing message" in msg
-    # stderr should also carry the prefixed message.
-    err = capsys.readouterr().err
-    assert "_Mod" in err
-    assert "user-facing message" in err
+    assert capsys.readouterr().err == ""
 
 
 def test_self_warning_does_not_raise(capsys) -> None:

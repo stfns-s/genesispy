@@ -62,6 +62,11 @@ SIMPLE_ALIASES: tuple[tuple[str, str], ...] = (
     ("generate_base",        "ununique_inst"),
     ("generate_w_name",      "generate_w_name"),
     ("clone",                "clone_inst"),
+    ("register_extension",   "register_extension"),
+    ("add_depend",           "add_depend"),
+    ("find_file",            "find_file"),
+    ("copy_side_file",       "copy_side_file"),
+    ("write_side_file",      "write_side_file"),
 )
 
 # Full set of bare-name aliases bound at every prelude site. The
