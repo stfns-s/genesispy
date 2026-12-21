@@ -5,7 +5,7 @@ from __future__ import annotations
 from importlib import import_module
 from typing import Any
 
-__version__ = "0.6.6"
+__version__ = "0.6.7"
 
 # Public names loaded on first use, so importing a submodule does not import the engine.
 _LAZY = {

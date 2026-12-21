@@ -2,6 +2,11 @@
 
 Notable changes to genesispy. Versions follow `pyproject.toml`.
 
+## 0.6.7
+
+- License changed from the Unlicense to BSD-2-Clause. Versions 0.6.6 and earlier remain under the
+  Unlicense. No code changes.
+
 ## 0.6.6
 
 New template calls:
